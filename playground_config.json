@@ -1,0 +1,116 @@
+{
+  "schema": [
+    {
+      "name": "offenseEnvironment",
+      "type": "number",
+      "label": "Offense Environment",
+      "default": 1.0,
+      "min": 0.7,
+      "max": 1.4,
+      "step": 0.05
+    },
+    {
+      "name": "homeFieldAdvantage",
+      "type": "number",
+      "label": "Home Field Advantage",
+      "default": 0.04,
+      "min": 0,
+      "max": 0.12,
+      "step": 0.01
+    },
+    {
+      "name": "fatigueImpact",
+      "type": "number",
+      "label": "Pitcher Fatigue Impact",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 1.5,
+      "step": 0.1
+    },
+    {
+      "name": "parkEffects",
+      "type": "number",
+      "label": "Ballpark Effects",
+      "description": "Scales ballpark HR and BABIP factor deviation from 1.0 (0 = neutral/off).",
+      "default": 1.0,
+      "min": 0,
+      "max": 1.5,
+      "step": 0.1
+    },
+    {
+      "name": "ttoEffect",
+      "type": "number",
+      "label": "Times Through Order (TTO)",
+      "description": "Scales batter familiarity shifts on the 2nd, 3rd, and 4th+ time facing the same pitcher (0 = off, 1.0 = default).",
+      "default": 1.0,
+      "min": 0,
+      "max": 1.5,
+      "step": 0.1
+    },
+    {
+      "name": "tradeAiRealism",
+      "type": "number",
+      "label": "Trade AI Positional Realism",
+      "description": "Scales AI club positional need weights, starter protection on thin rosters, and surplus trade discounts (0 = legacy flat need boost, 1.0 = default).",
+      "default": 1.0,
+      "min": 0,
+      "max": 1.5,
+      "step": 0.1
+    },
+    {
+      "name": "pointsPerWin",
+      "type": "number",
+      "label": "Points Per Win",
+      "default": 100,
+      "min": 50,
+      "max": 250,
+      "step": 25
+    },
+    {
+      "name": "playoffSeriesBonus",
+      "type": "number",
+      "label": "Playoff Series Bonus",
+      "default": 750,
+      "min": 250,
+      "max": 1500,
+      "step": 250
+    },
+    {
+      "name": "enableDhEverywhere",
+      "type": "boolean",
+      "label": "Universal DH",
+      "default": true
+    },
+    {
+      "name": "defaultMusicVolume",
+      "type": "number",
+      "label": "Default Music Volume",
+      "default": 0.3,
+      "min": 0,
+      "max": 1,
+      "step": 0.05
+    },
+    {
+      "name": "defaultSfxVolume",
+      "type": "number",
+      "label": "Default SFX Volume",
+      "default": 0.55,
+      "min": 0,
+      "max": 1,
+      "step": 0.05
+    }
+  ],
+  "values": {
+    "offenseEnvironment": 1.0,
+    "homeFieldAdvantage": 0.04,
+    "fatigueImpact": 1.0,
+    "parkEffects": 1.0,
+    "ttoEffect": 1.0,
+    "tradeAiRealism": 1.0,
+    "pointsPerWin": 100,
+    "playoffSeriesBonus": 750,
+    "enableDhEverywhere": true,
+    "defaultMusicVolume": 0.3,
+    "defaultSfxVolume": 0.55
+  }
+}
