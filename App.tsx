@@ -3,7 +3,6 @@
 import {
   Activity,
   ArrowLeft,
-  Clock,
   Shield,
   Sparkles,
   Star,
@@ -34,6 +33,7 @@ import {
   simulateAllStarGameNow,
 } from './baseballEngine';
 import type {
+  AnyTaskId,
   BigMomentAlert,
   BigMomentKind,
   FieldPosition,
@@ -45,8 +45,10 @@ import type {
   SeasonState,
   StaffMember,
   StaffRole,
+  TaskScope,
 } from './baseballTypes';
 import {ClubhouseHubView} from './components/ClubhouseHubView';
+import {DailyTasksView} from './components/DailyTasksView';
 import {
   AllStarModal,
   BoxScoreModal,
@@ -89,11 +91,8 @@ import {PlayerAlmanacModal} from './components/PlayerPortrait';
 import {ProspectScoutingReadyModal} from './components/ProspectScoutingReadyModal';
 import {SaveBackupModal} from './components/SaveBackupModal';
 import {SeasonSelectorView} from './components/SeasonSelectorView';
-import {
-  EndOfSeasonStaffModal,
-  StaffAlmanacModal,
-  StaffNegotiationModal,
-} from './components/StaffModals';
+import {StaffAlmanacModal} from './components/StaffModals';
+import type {StaffUpgradeFeedback} from './components/StaffPanel';
 import {
   CompletedTradeGradePresentation,
   TradeGradeModal,
@@ -201,17 +200,21 @@ import {
 import {RECORD_CATEGORY_LIST} from './historyAndRecordsEngine';
 import {isMvpPanelUnlocked} from './mvpVoterEngine';
 import {
-  applyStaffContractExtension,
-  computeStaffContractDemand,
-  getExpiredUserStaff,
   getStaffByRole,
   getVacantUserStaff,
   hireStaffReplacement,
   investInStaffUpgrade,
   isPlayerInjured,
-  letStaffMemberWalk,
-  STAFF_ROLE_META,
+  refreshStaffMarket,
 } from './staffEngine';
+import {
+  claimAll,
+  claimTask,
+  ensureSeasonTasks,
+  ensureWeeklyTasks,
+  markLoginBonusAvailable,
+  TP_CONFIG,
+} from './trainingPointsEngine';
 import {
   dismissStaffInsight,
   markStaffInsightRead,
@@ -304,6 +307,7 @@ type ClubhouseSubView =
   | 'ROSTER'
   | 'FIELD'
   | 'GM_PROFILE'
+  | 'DAILY_TASKS'
   | FrontOfficeSubTab;
 
 interface CustomWindow extends Window {
@@ -439,6 +443,9 @@ export default function App() {
   const [rosterBackTarget, setRosterBackTarget] = useState<
     'SEASON' | 'CLUBHOUSE'
   >('CLUBHOUSE');
+  const [dailyTasksBackTarget, setDailyTasksBackTarget] = useState<
+    'SEASON' | 'CLUBHOUSE'
+  >('SEASON');
   const [tradePrefill, setTradePrefill] = useState<TradePrefillTarget | null>(
     null,
   );
@@ -621,10 +628,8 @@ export default function App() {
     teamId?: string;
     isMarketCandidate?: boolean;
   } | null>(null);
-  const [staffNegotiationRole, setStaffNegotiationRole] =
-    useState<StaffRole | null>(null);
-  const [isStaffContractsModalOpen, setIsStaffContractsModalOpen] =
-    useState(false);
+  const [lastStaffUpgradeFeedback, setLastStaffUpgradeFeedback] =
+    useState<StaffUpgradeFeedback | null>(null);
   const [isAllStarModalOpen, setIsAllStarModalOpen] = useState(false);
   const [isClubSwitcherOpen, setIsClubSwitcherOpen] = useState(false);
   const [isGameMenuOpen, setIsGameMenuOpen] = useState(false);
@@ -675,6 +680,9 @@ export default function App() {
       if (proSection) setRosterProTab(proSection);
       if (sub === 'ROSTER') {
         setRosterBackTarget(backTarget ?? 'CLUBHOUSE');
+      }
+      if (sub === 'DAILY_TASKS') {
+        setDailyTasksBackTarget(backTarget ?? 'SEASON');
       }
       setMainTab('CLUBHOUSE');
       setClubhouseSubView(sub);
@@ -992,7 +1000,6 @@ export default function App() {
       !isEventsInboxOpen &&
       !isFinaleOpen &&
       !isGMOffersModalOpen &&
-      !isStaffContractsModalOpen &&
       !isAllStarModalOpen &&
       !isClubSwitcherOpen &&
       !isHowToPlayOpen &&
@@ -1004,7 +1011,6 @@ export default function App() {
       !completedTradeGrade &&
       !tradeCompareOffer &&
       !inspectedStaff &&
-      !staffNegotiationRole &&
       !backupModalState,
   );
 
@@ -1146,8 +1152,6 @@ export default function App() {
       Boolean(tradeCompareOffer) ||
       Boolean(inspectedInterviewId) ||
       Boolean(inspectedStaff) ||
-      Boolean(staffNegotiationRole) ||
-      isStaffContractsModalOpen ||
       isAllStarModalOpen ||
       isClubSwitcherOpen ||
       isGameMenuOpen ||
@@ -1185,8 +1189,6 @@ export default function App() {
     tradeCompareOffer,
     inspectedInterviewId,
     inspectedStaff,
-    staffNegotiationRole,
-    isStaffContractsModalOpen,
     isAllStarModalOpen,
     isClubSwitcherOpen,
     isGameMenuOpen,
@@ -1220,8 +1222,7 @@ export default function App() {
     setTradeCompareOffer(null);
     setInspectedInterviewId(null);
     setInspectedStaff(null);
-    setStaffNegotiationRole(null);
-    setIsStaffContractsModalOpen(false);
+    setLastStaffUpgradeFeedback(null);
     setIsAllStarModalOpen(false);
     setIsClubSwitcherOpen(false);
     setIsGameMenuOpen(false);
@@ -1249,6 +1250,9 @@ export default function App() {
       const chosenClubId =
         clubId ?? seasonRef.current?.userTeamId ?? DEFAULT_CLUB_ID;
       const fresh = createNewSeason(chosenClubId);
+      markLoginBonusAvailable(fresh);
+      ensureWeeklyTasks(fresh);
+      ensureSeasonTasks(fresh);
       const club = fresh.teams[fresh.userTeamId];
       const fallbackName = club
         ? defaultSaveNameForClub(club.city, club.mascot)
@@ -1332,12 +1336,43 @@ export default function App() {
         loaded.postseason?.championTeamId === loaded.userTeamId;
       runWonRef.current = isWon;
 
+      const prevDayKey = loaded.trainingPoints?.daily?.dayKey ?? null;
+      const prevWeekKey = loaded.trainingPoints?.weekly?.key ?? null;
+      const prevSeasonKey = loaded.trainingPoints?.season?.key ?? null;
+      const prevBalance = loaded.trainingPoints?.balance ?? null;
+      const prevTaskCount = loaded.trainingPoints?.daily?.tasks?.length ?? 0;
+      const prevWeeklyCount = loaded.trainingPoints?.weekly?.tasks?.length ?? 0;
+      const prevSeasonCount = loaded.trainingPoints?.season?.tasks?.length ?? 0;
+      const loginMarked = markLoginBonusAvailable(loaded);
+      ensureWeeklyTasks(loaded);
+      ensureSeasonTasks(loaded);
+      const tpChanged =
+        loginMarked ||
+        loaded.trainingPoints?.daily?.dayKey !== prevDayKey ||
+        loaded.trainingPoints?.weekly?.key !== prevWeekKey ||
+        loaded.trainingPoints?.season?.key !== prevSeasonKey ||
+        loaded.trainingPoints?.balance !== prevBalance ||
+        (loaded.trainingPoints?.daily?.tasks?.length ?? 0) !== prevTaskCount ||
+        (loaded.trainingPoints?.weekly?.tasks?.length ?? 0) !== prevWeeklyCount ||
+        (loaded.trainingPoints?.season?.tasks?.length ?? 0) !== prevSeasonCount;
+
       lastSavedSeasonRef.current = loaded;
       setLoadErrorSlot(null);
       setActiveSlotId(slotId);
       setActiveSaveName(resolvedName);
-      if (opts.savedAtMs) {
-        setLastSavedAtMs(opts.savedAtMs);
+      let resolvedSavedAtMs = opts.savedAtMs ?? null;
+      if (resolvedSavedAtMs) {
+        setLastSavedAtMs(resolvedSavedAtMs);
+      }
+      if (tpChanged) {
+        void saveSeasonToSlotAsync(slotId, loaded, resolvedName).then(
+          (saved) => {
+            setSlotIndex(saved.index);
+            if (saved.ok && saved.savedAt && activeSlotIdRef.current === slotId) {
+              setLastSavedAtMs(saved.savedAt);
+            }
+          },
+        );
       }
       setSeason(loaded);
       setSelectedDayIndex(loaded.currentDayIndex);
@@ -1357,11 +1392,7 @@ export default function App() {
       clearAllModals();
 
       if (loaded.phase === 'COMPLETED') {
-        const needsStaffReview =
-          getExpiredUserStaff(loaded).length > 0 ||
-          getVacantUserStaff(loaded).length > 0;
-        setIsStaffContractsModalOpen(needsStaffReview);
-        setIsFinaleOpen(!needsStaffReview);
+        setIsFinaleOpen(true);
       }
 
       setViewMode('DASHBOARD');
@@ -1443,6 +1474,7 @@ export default function App() {
           : undefined;
 
         if (result.migrated) {
+          markLoginBonusAvailable(loaded);
           const upgradeSave = await saveSeasonToSlotAsync(
             slotId,
             loaded,
@@ -1788,13 +1820,7 @@ export default function App() {
           level: nextLevel,
           score: next.ledgerScore,
         });
-        const expiredNow = getExpiredUserStaff(next);
-        if (expiredNow.length > 0) {
-          setIsFinaleOpen(false);
-          setIsStaffContractsModalOpen(true);
-        } else {
-          setIsFinaleOpen(true);
-        }
+        setIsFinaleOpen(true);
         if (wonTitle) {
           gameAudio.playVictoryFanfare();
         } else {
@@ -1932,6 +1958,7 @@ export default function App() {
         let crowdCueFiredThisPlay = false;
         const isMassiveMoment =
           triggeredMoment?.kind === 'WALK_OFF' ||
+          triggeredMoment?.kind === 'MILESTONE' ||
           triggeredMoment?.kind === 'GRAND_SLAM' ||
           Boolean(last.isWalkOff);
         const isBigStrikeoutMoment =
@@ -3389,7 +3416,10 @@ export default function App() {
         const lw = draft.leagueWire;
         if (lw) {
           lw.items.forEach((it) => {
-            if (it.kind === 'INTERVIEW' || isHighSignalNewsWireItem(it)) {
+            if (
+              it.kind === 'INTERVIEW' ||
+              isHighSignalNewsWireItem(it, draft.userTeamId)
+            ) {
               it.read = true;
             }
           });
@@ -4400,9 +4430,8 @@ export default function App() {
     setSeason(draft);
     setInspectedTeamId(teamId);
     setNegotiationTarget(null);
-    setStaffNegotiationRole(null);
     setInspectedStaff(null);
-    setIsStaffContractsModalOpen(false);
+    setLastStaffUpgradeFeedback(null);
     setLiveGame(null);
     setAutoPlay(false);
     setCompareSlotAId(null);
@@ -4532,35 +4561,145 @@ export default function App() {
     [persistSeasonToActiveSlot],
   );
 
-  const handleHireStaff = useCallback((candidateId: string) => {
-    const current = seasonRef.current;
-    if (!current) return;
-    const draft = cloneSeason(current);
-    const res = hireStaffReplacement(draft, candidateId);
-    if (res.ok) {
-      recalculateQueuedScoutingDurations(draft);
-      setSeason(draft);
-      gameAudio.playLevelUpStinger();
-    } else {
-      gameAudio.playErrorBuzz();
-    }
-  }, []);
-
-  const handleUpgradeStaff = useCallback((role: StaffRole) => {
-    const current = seasonRef.current;
-    if (!current) return;
-    const draft = cloneSeason(current);
-    const res = investInStaffUpgrade(draft, role);
-    if (res.ok) {
-      if (role === 'HEAD_SCOUT') {
-        recalculateQueuedScoutingDurations(draft);
+  const handleHireStaff = useCallback(
+    (role: StaffRole, candidateId: string) => {
+      const current = seasonRef.current;
+      if (!current) return;
+      const draft = cloneSeason(current);
+      const res = hireStaffReplacement(draft, role, candidateId);
+      if (res.ok) {
+        if (role === 'HEAD_SCOUT') {
+          recalculateQueuedScoutingDurations(draft);
+        }
+        setSeason(draft);
+        showStatusToast(res.message, 'success');
+        gameAudio.playLevelUpStinger();
+      } else {
+        showStatusToast(res.message, 'error');
+        gameAudio.playErrorBuzz();
       }
+    },
+    [showStatusToast],
+  );
+
+  const handleUpgradeStaff = useCallback(
+    (role: StaffRole) => {
+      const current = seasonRef.current;
+      if (!current) return;
+      const draft = cloneSeason(current);
+      const res = investInStaffUpgrade(draft, role);
+      if (res.ok) {
+        if (role === 'HEAD_SCOUT') {
+          recalculateQueuedScoutingDurations(draft);
+        }
+        const upgradedMember = getStaffByRole(
+          draft.teams[draft.userTeamId]?.staff,
+          role,
+        );
+        const feedbackText =
+          typeof res.gradeGain === 'number' && typeof res.newLevel === 'number'
+            ? `+${res.gradeGain} grade, now Lv ${res.newLevel}${res.specialtyUnlocked ? ' · Premier specialty unlocked!' : ''}`
+            : res.message;
+        setLastStaffUpgradeFeedback({
+          role,
+          memberId: upgradedMember?.id,
+          text: feedbackText,
+          timestamp: Date.now(),
+        });
+        setSeason(draft);
+        showStatusToast(feedbackText, 'success');
+        gameAudio.playLevelUpStinger();
+      } else {
+        showStatusToast(res.message, 'error');
+        gameAudio.playErrorBuzz();
+      }
+    },
+    [showStatusToast],
+  );
+
+  const handleRefreshStaffMarket = useCallback(
+    (role: StaffRole) => {
+      const current = seasonRef.current;
+      if (!current) return;
+      const draft = cloneSeason(current);
+      const res = refreshStaffMarket(draft, role);
+      if (res.ok) {
+        setSeason(draft);
+        showStatusToast(res.message, 'success');
+        gameAudio.playConfirmSelect();
+      } else {
+        showStatusToast(res.message, 'error');
+        gameAudio.playErrorBuzz();
+      }
+    },
+    [showStatusToast],
+  );
+
+  // --- DAILY / WEEKLY / SEASON TASKS MANUAL CLAIM & VISIBILITY ROLLOVER ---
+  const handleClaimTask = useCallback(
+    (scope: TaskScope, taskId: AnyTaskId) => {
+      const current = seasonRef.current;
+      if (!current) return;
+      const draft = cloneSeason(current);
+      const res = claimTask(draft, scope, taskId);
+      if (!res.ok) return;
       setSeason(draft);
-      gameAudio.playLevelUpStinger();
-    } else {
-      gameAudio.playErrorBuzz();
-    }
-  }, []);
+      void persistSeasonToActiveSlot(draft, {toastMode: 'silent'});
+      showStatusToast(`+${res.amount} TP claimed`, 'success');
+      gameAudio.playCoinPickup();
+    },
+    [persistSeasonToActiveSlot, showStatusToast],
+  );
+
+  const handleClaimAllScope = useCallback(
+    (scope: TaskScope) => {
+      const current = seasonRef.current;
+      if (!current) return;
+      const draft = cloneSeason(current);
+      const total = claimAll(draft, scope);
+      if (total <= 0) return;
+      setSeason(draft);
+      void persistSeasonToActiveSlot(draft, {toastMode: 'silent'});
+      showStatusToast(`+${total} TP claimed`, 'success');
+      gameAudio.playPowerupChime();
+    },
+    [persistSeasonToActiveSlot, showStatusToast],
+  );
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const current = seasonRef.current;
+      if (!current) return;
+      const draft = cloneSeason(current);
+      const prevDayKey = current.trainingPoints?.daily?.dayKey ?? null;
+      const prevWeekKey = current.trainingPoints?.weekly?.key ?? null;
+      const prevSeasonKey = current.trainingPoints?.season?.key ?? null;
+      const prevBalance = current.trainingPoints?.balance ?? null;
+      const prevTaskCount = current.trainingPoints?.daily?.tasks?.length ?? 0;
+      const prevWeeklyCount = current.trainingPoints?.weekly?.tasks?.length ?? 0;
+      const prevSeasonCount = current.trainingPoints?.season?.tasks?.length ?? 0;
+      const marked = markLoginBonusAvailable(draft);
+      ensureWeeklyTasks(draft);
+      ensureSeasonTasks(draft);
+      const changed =
+        marked ||
+        draft.trainingPoints?.daily?.dayKey !== prevDayKey ||
+        draft.trainingPoints?.weekly?.key !== prevWeekKey ||
+        draft.trainingPoints?.season?.key !== prevSeasonKey ||
+        draft.trainingPoints?.balance !== prevBalance ||
+        (draft.trainingPoints?.daily?.tasks?.length ?? 0) !== prevTaskCount ||
+        (draft.trainingPoints?.weekly?.tasks?.length ?? 0) !== prevWeeklyCount ||
+        (draft.trainingPoints?.season?.tasks?.length ?? 0) !== prevSeasonCount;
+      if (!changed) return;
+      setSeason(draft);
+      void persistSeasonToActiveSlot(draft, {toastMode: 'silent'});
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [persistSeasonToActiveSlot]);
 
   const handleOpenStaffProfile = useCallback(
     (member: StaffMember, teamId?: string, isMarketCandidate?: boolean) => {
@@ -4569,53 +4708,6 @@ export default function App() {
     },
     [],
   );
-
-  const handleOpenStaffNegotiation = useCallback((role: StaffRole) => {
-    gameAudio.playCrispClick();
-    setStaffNegotiationRole(role);
-  }, []);
-
-  const handleAcceptStaffExtension = useCallback(
-    (role: StaffRole, salaryM: number, years: number) => {
-      const current = seasonRef.current;
-      if (!current) return;
-      const draft = cloneSeason(current);
-      const team = draft.teams[draft.userTeamId];
-      const member = team?.staff ? getStaffByRole(team.staff, role) : undefined;
-      if (!team || !member) return;
-      const demand = computeStaffContractDemand(member, team, draft.pulse);
-      const res = applyStaffContractExtension(
-        draft,
-        role,
-        salaryM,
-        years,
-        demand,
-      );
-      if (res.ok) {
-        setSeason(draft);
-        gameAudio.playPowerupChime();
-      } else {
-        gameAudio.playErrorBuzz();
-      }
-    },
-    [],
-  );
-
-  const handleLetStaffWalk = useCallback((role: StaffRole) => {
-    const current = seasonRef.current;
-    if (!current) return;
-    const draft = cloneSeason(current);
-    const res = letStaffMemberWalk(draft, role);
-    if (res.ok) {
-      if (role === 'HEAD_SCOUT') {
-        recalculateQueuedScoutingDurations(draft);
-      }
-      setSeason(draft);
-      gameAudio.playFootstepWood();
-    } else {
-      gameAudio.playErrorBuzz();
-    }
-  }, []);
 
   const handleAdvanceOffseasonDay = useCallback(() => {
     if (simBusyRef.current) return;
@@ -4727,8 +4819,6 @@ export default function App() {
     setTradeCompareOffer(null);
     setInspectedInterviewId(null);
     setInspectedStaff(null);
-    setStaffNegotiationRole(null);
-    setIsStaffContractsModalOpen(false);
     setIsFinaleOpen(false);
     setIsGMOffersModalOpen(false);
     setGameState({
@@ -4925,11 +5015,6 @@ export default function App() {
           handleAcknowledgeScoutingAlert(false);
           return;
         }
-        if (staffNegotiationRole) {
-          e.preventDefault();
-          setStaffNegotiationRole(null);
-          return;
-        }
         if (inspectedStaff) {
           e.preventDefault();
           setInspectedStaff(null);
@@ -4948,11 +5033,6 @@ export default function App() {
         if (negotiationTarget) {
           e.preventDefault();
           setNegotiationTarget(null);
-          return;
-        }
-        if (isStaffContractsModalOpen) {
-          e.preventDefault();
-          setIsStaffContractsModalOpen(false);
           return;
         }
         if (isAllStarModalOpen) {
@@ -5000,6 +5080,11 @@ export default function App() {
           e.preventDefault();
           if (clubhouseSubView === 'ROSTER' && rosterBackTarget === 'SEASON') {
             goToSeason('CLUBHOUSE');
+          } else if (
+            clubhouseSubView === 'DAILY_TASKS' &&
+            dailyTasksBackTarget === 'SEASON'
+          ) {
+            goToSeason('CLUBHOUSE');
           } else {
             goToClubhouse('HUB');
           }
@@ -5028,8 +5113,6 @@ export default function App() {
         Boolean(tradeCompareOffer) ||
         Boolean(inspectedInterview) ||
         Boolean(inspectedStaff) ||
-        Boolean(staffNegotiationRole) ||
-        isStaffContractsModalOpen ||
         isAllStarModalOpen ||
         isClubSwitcherOpen ||
         isGameMenuOpen ||
@@ -5102,8 +5185,6 @@ export default function App() {
     completedTradeGrade,
     tradeCompareOffer,
     inspectedStaff,
-    staffNegotiationRole,
-    isStaffContractsModalOpen,
     isAllStarModalOpen,
     isClubSwitcherOpen,
     isGameMenuOpen,
@@ -5117,6 +5198,7 @@ export default function App() {
     seasonSubTab,
     clubhouseSubView,
     rosterBackTarget,
+    dailyTasksBackTarget,
     goToSeason,
     goToClubhouse,
     clearCompletedLiveGame,
@@ -5196,15 +5278,11 @@ export default function App() {
   const isUserOnDraftClock = Boolean(
     season && isDraftActive && currentDraftSlot?.teamId === season.userTeamId,
   );
-  const expiredUserStaff = useMemo(
-    () => (season ? getExpiredUserStaff(season) : []),
-    [season],
-  );
   const vacantUserStaff = useMemo(
     () => (season ? getVacantUserStaff(season) : []),
     [season],
   );
-  const staffAlertTotal = expiredUserStaff.length + vacantUserStaff.length;
+  const staffAlertTotal = vacantUserStaff.length;
   const hasPendingGmResolution = Boolean(
     season?.phase === 'COMPLETED' &&
       ((season.gmProfile?.pendingOffseasonOffers?.length ?? 0) > 0 ||
@@ -5242,6 +5320,13 @@ export default function App() {
       clubhouseSubView === 'DRAFT' ||
       clubhouseSubView === 'BALLPARK' ||
       clubhouseSubView === 'FINANCES');
+  const trainingPointsBalance = useMemo(() => {
+    const raw = season?.trainingPoints?.balance;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, Math.round(raw));
+    }
+    return TP_CONFIG.startBalance;
+  }, [season?.trainingPoints?.balance]);
   const clubhouseUrgentAlert =
     !userRosterLegality.isLegal ||
     staffAlertTotal > 0 ||
@@ -5287,6 +5372,32 @@ export default function App() {
   const isGameDayScreen = mainTab === 'SEASON' && seasonSubTab === 'GAMEDAY';
   const isScheduleScreen = mainTab === 'SEASON' && seasonSubTab === 'SCHEDULE';
   const isViewportFittedGameDay = Boolean(isGameDayScreen && liveGame);
+
+  // Measure actual rendered height of mobile-bottom-nav (includes border + env(safe-area-inset-bottom))
+  const [bottomNavEl, setBottomNavEl] = useState<HTMLElement | null>(null);
+  const [bottomNavHeight, setBottomNavHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!bottomNavEl) {
+      setBottomNavHeight(null);
+      return;
+    }
+    const measure = () => {
+      const nextHeight = Math.round(bottomNavEl.offsetHeight);
+      setBottomNavHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(bottomNavEl);
+    }
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [bottomNavEl]);
 
   // Auto-close the Main Season Hamburger Menu dropdown whenever navigating away from Season overview
   useEffect(() => {
@@ -5361,7 +5472,7 @@ export default function App() {
             <div
               className={
                 isViewportFittedGameDay
-                  ? 'w-full max-w-[1680px] mx-auto flex-1 min-h-0 flex flex-col px-2 sm:px-3 pt-1.5 pb-[64px]'
+                  ? 'w-full max-w-[1680px] mx-auto flex-1 min-h-0 flex flex-col px-2 sm:px-3 pt-1.5'
                   : isGameDayScreen
                     ? 'w-full max-w-[1680px] mx-auto px-2 sm:px-3 pt-2 pb-[68px]'
                     : 'w-full max-w-[1680px] mx-auto px-2.5 sm:px-4 lg:px-5 pt-3 pb-[68px]'
@@ -5370,7 +5481,9 @@ export default function App() {
                 isViewportFittedGameDay
                   ? {
                       paddingBottom:
-                        'calc(64px + env(safe-area-inset-bottom, 0px))',
+                        bottomNavHeight !== null && bottomNavHeight > 0
+                          ? `${bottomNavHeight + 4}px`
+                          : 'calc(64px + env(safe-area-inset-bottom, 0px))',
                     }
                   : !isGameDayScreen
                     ? {
@@ -5905,59 +6018,37 @@ export default function App() {
             </div>
           )}
 
-          {/* Prominent Staff Contract Expiration / Vacancy Notification Banner */}
+          {/* Vacant Staff Role Notification Banner */}
           {!isViewportFittedGameDay && staffAlertTotal > 0 && (
             <div
-              data-testid="staff-expiration-alert-banner"
+              data-testid="staff-vacancy-alert-banner"
               className="mb-3 rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm"
               style={{
-                backgroundColor:
-                  expiredUserStaff.length > 0
-                    ? THEME.crimsonSoft
-                    : THEME.goldSoft,
-                borderColor:
-                  expiredUserStaff.length > 0
-                    ? THEME.crimsonBorder
-                    : THEME.goldBorder,
+                backgroundColor: THEME.goldSoft,
+                borderColor: THEME.goldBorder,
               }}>
-              <div className="flex items-start sm:items-center gap-2 min-w-0">
-                <Clock
-                  size={18}
-                  color={
-                    expiredUserStaff.length > 0 ? THEME.crimson : THEME.gold
-                  }
-                  className="shrink-0 mt-0.5 sm:mt-0"
-                />
-                <div className="min-w-0">
-                  <div
-                    className="text-xs sm:text-sm font-bold leading-snug"
-                    style={{
-                      color:
-                        expiredUserStaff.length > 0
-                          ? THEME.crimson
-                          : THEME.gold,
-                    }}>
-                    {expiredUserStaff.length > 0
-                      ? `Staff Contract Expiration Alert: ${expiredUserStaff.length} ${expiredUserStaff.length === 1 ? 'Contract Expired' : 'Contracts Expired'} (${expiredUserStaff.map((s) => `${STAFF_ROLE_META[s.role].shortTitle} ${s.name}`).join(', ')})`
-                      : `${vacantUserStaff.length} Vacant Staff ${vacantUserStaff.length === 1 ? 'Role' : 'Roles'} (${vacantUserStaff.map((s) => STAFF_ROLE_META[s.role].title).join(', ')})`}
-                  </div>
+              <div className="min-w-0">
+                <div
+                  className="text-xs sm:text-sm font-bold leading-snug"
+                  style={{color: THEME.gold}}>
+                  {vacantUserStaff.length} Vacant Staff{' '}
+                  {vacantUserStaff.length === 1 ? 'Role' : 'Roles'} — Hire a
+                  replacement in Front Office using Training Points (TP)
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => {
                   gameAudio.playConfirmSelect();
-                  setIsStaffContractsModalOpen(true);
+                  goToFrontOffice('STAFF');
                 }}
-                data-testid="review-expiring-contracts-button"
+                data-testid="open-staff-for-vacancy-button"
                 className="px-3.5 py-1.5 min-h-[36px] rounded-lg font-bold text-xs shrink-0"
                 style={{
-                  backgroundColor:
-                    expiredUserStaff.length > 0 ? '#DC2626' : THEME.gold,
-                  color:
-                    expiredUserStaff.length > 0 ? '#FFFFFF' : '#0A1118',
+                  backgroundColor: THEME.gold,
+                  color: '#0A1118',
                 }}>
-                Review Expiring Contracts →
+                Open Staff →
               </button>
             </div>
           )}
@@ -6126,6 +6217,16 @@ export default function App() {
                   activeSaveName,
                   activeSlotId,
                   lastSavedTimeLabel,
+                  trainingPointsBalance,
+                  onOpenDailyTasks: () => {
+                    gameAudio.playCrispClick();
+                    goToClubhouse(
+                      'DAILY_TASKS',
+                      season.userTeamId,
+                      undefined,
+                      'SEASON',
+                    );
+                  },
                   onOpenInbox: () => handleOpenLeagueWire('INBOX', false),
                   onOpenTasks: () => handleOpenLeagueWire('TASKS', false),
                   onToggleMenu: () => setIsGameMenuOpen((prev) => !prev),
@@ -6283,6 +6384,26 @@ export default function App() {
               onOpenGMProfile={() => {
                 gameAudio.playCrispClick();
                 goToClubhouse('GM_PROFILE');
+              }}
+            />
+          )}
+
+          {mainTab === 'CLUBHOUSE' && clubhouseSubView === 'DAILY_TASKS' && (
+            <DailyTasksView
+              season={season}
+              onBack={() => {
+                gameAudio.playCrispClick();
+                if (dailyTasksBackTarget === 'SEASON') {
+                  goToSeason('CLUBHOUSE');
+                } else {
+                  goToClubhouse('HUB');
+                }
+              }}
+              onClaimTask={handleClaimTask}
+              onClaimAllScope={handleClaimAllScope}
+              onOpenStaff={() => {
+                gameAudio.playCrispClick();
+                goToFrontOffice('STAFF');
               }}
             />
           )}
@@ -6468,16 +6589,14 @@ export default function App() {
                     onOpenNegotiation={handleOpenNegotiation}
                     onHireStaff={handleHireStaff}
                     onUpgradeStaff={handleUpgradeStaff}
+                    onRefreshStaffMarket={handleRefreshStaffMarket}
                     onOpenStaffProfile={handleOpenStaffProfile}
-                    onOpenStaffNegotiation={handleOpenStaffNegotiation}
-                    onOpenStaffContractsModal={() =>
-                      setIsStaffContractsModalOpen(true)
-                    }
                     onInspectRoster={(tid) => {
                       gameAudio.playCrispClick();
                       goToClubhouse('ROSTER', tid, 'PLB');
                     }}
                     onOpenPlayerCard={handleOpenPlayerCard}
+                    lastUpgradeFeedback={lastStaffUpgradeFeedback}
                   />
                 </Suspense>
               </ErrorBoundary>
@@ -6582,6 +6701,7 @@ export default function App() {
           UNIVERSAL FIXED BOTTOM 4-TAB NAVIGATION DOCK (MOBILE & DESKTOP)
           ===================================================================== */}
       <nav
+        ref={setBottomNavEl}
         aria-label="Primary Dashboard Navigation"
         data-testid="mobile-bottom-nav"
         className="fixed bottom-0 inset-x-0 z-40 border-t backdrop-blur-md"
@@ -6920,7 +7040,6 @@ export default function App() {
               }
               onOpenField={() => goToClubhouse('FIELD', season.userTeamId)}
               onOpenStaff={() => goToFrontOffice('STAFF')}
-              onOpenStaffReview={() => setIsStaffContractsModalOpen(true)}
               onOpenTrade={() => goToFrontOffice('TRADE')}
               onOpenContracts={() => goToFrontOffice('CONTRACTS')}
               onOpenDraftRoom={() => goToFrontOffice('DRAFT')}
@@ -6941,39 +7060,15 @@ export default function App() {
         <HowToPlayModal onClose={() => setIsHowToPlayOpen(false)} />
       )}
 
-      {isStaffContractsModalOpen && (
-        <EndOfSeasonStaffModal
-          season={season}
-          onNegotiateStaff={handleOpenStaffNegotiation}
-          onLetWalk={handleLetStaffWalk}
-          onHireStaff={handleHireStaff}
-          onOpenStaffProfile={handleOpenStaffProfile}
-          onOpenFrontOffice={() => goToFrontOffice('STAFF')}
-          onOpenSeasonSummary={() => setIsFinaleOpen(true)}
-          onContinueNextSeason={handleContinueNextSeason}
-          onClose={() => setIsStaffContractsModalOpen(false)}
-        />
-      )}
-
       {inspectedStaff && (
         <StaffAlmanacModal
           season={season}
           staffRef={inspectedStaff}
           onUpgradeStaff={handleUpgradeStaff}
-          onNegotiateStaff={handleOpenStaffNegotiation}
           onHireStaff={handleHireStaff}
-          onLetWalk={handleLetStaffWalk}
+          onRefreshStaffMarket={handleRefreshStaffMarket}
+          lastUpgradeFeedback={lastStaffUpgradeFeedback}
           onClose={() => setInspectedStaff(null)}
-        />
-      )}
-
-      {staffNegotiationRole && (
-        <StaffNegotiationModal
-          season={season}
-          role={staffNegotiationRole}
-          onAcceptExtension={handleAcceptStaffExtension}
-          onLetWalk={handleLetStaffWalk}
-          onClose={() => setStaffNegotiationRole(null)}
         />
       )}
 
@@ -6984,10 +7079,6 @@ export default function App() {
           onContinueFranchise={handleContinueNextSeason}
           onHonorContractAndAdvance={handleHonorContractAndAdvance}
           onAcceptGMOfferAndAdvance={handleAcceptGMOfferAndAdvance}
-          onReviewExpiringStaff={() => {
-            setIsFinaleOpen(false);
-            setIsStaffContractsModalOpen(true);
-          }}
           onOpenHistory={() => {
             setIsFinaleOpen(false);
             goToHistory('SEASON_HISTORY');

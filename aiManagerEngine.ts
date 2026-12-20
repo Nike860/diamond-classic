@@ -20,10 +20,19 @@ import {
 } from './defenseEngine';
 import {isPlayerInjured} from './staffEngine';
 import {
+  computeLeverageIndex,
   hydrateBullpenStaminaOnPlayer,
   syncTeamBullpenOrder,
 } from './utils/bullpenFatigue';
 import {getPlatoonSplitMod} from './utils/paOutcomeModel';
+
+/**
+ * Master safety switch for IQ/leverage/platoon-aware late-game CPU offense
+ * (smart pinch-hitting upgrades & late-game pinch-running).
+ * When `false`, `evaluateCpuPinchHitDecision` reverts 100% to legacy behavior
+ * and `evaluateCpuPinchRunDecision` always returns `null`.
+ */
+export const ENABLE_SMART_LATE_GAME_OFFENSE = true;
 
 // ============================================================================
 // PURE INTERNAL UTILITIES (ZERO CIRCULAR IMPORTS)
@@ -872,6 +881,7 @@ export interface LateGameBatterProfile {
   playerId: string;
   name: string;
   position: Position;
+  defensivePosition?: FieldPosition;
   bats?: Player['bats'];
   age: number;
   contact: number;
@@ -887,14 +897,13 @@ export interface LateGameBatterProfile {
 
 const PLATOON_PINCH_HIT_WEIGHT = 200; // +0.03 -> +6 pts, -0.02 -> -4 pts (10-pt swing on 0..100 offense scale)
 
-/**
- * Evaluates whether a CPU manager should deploy a pinch-hitter in the 7th+
- * inning of a close game (score diff <= 2) with runners on base or trailing/tied.
- * Incorporates handedness platoon matchups (`getPlatoonSplitMod * 200`) so
- * opposite-hand bench bats and switch hitters (`'S'`) are prioritized over
- * same-hand bench bats in high-leverage spots.
- */
-export function evaluateCpuPinchHitDecision(params: {
+function computeLateGameOffense(
+  b: Pick<LateGameBatterProfile, 'contact' | 'power'>,
+): number {
+  return b.contact * 0.52 + b.power * 0.48;
+}
+
+export interface CpuPinchHitDecisionInput {
   inning: number;
   battingRuns: number;
   fieldingRuns: number;
@@ -903,7 +912,27 @@ export function evaluateCpuPinchHitDecision(params: {
   availableBench: LateGameBatterProfile[];
   alreadySubbedCount: number;
   activePitcher?: Pick<Player, 'throws'> | null;
-}): LateGameBatterProfile | null {
+  /** Batting club manager's highLeverageBullpenIq (0..1) */
+  managerIq?: number;
+  /** Current plate-appearance leverage index from computeLeverageIndex */
+  leverage?: number;
+  /** Current outs in the half-inning (0, 1, or 2) */
+  outs?: number;
+  /** Opposing active pitcher quality (`overall`) */
+  activePitcherOverall?: number;
+}
+
+/**
+ * Evaluates whether a CPU manager should deploy a pinch-hitter in the 7th+
+ * inning of a close game (score diff <= 2) with runners on base or trailing/tied.
+ * Incorporates handedness platoon matchups (`getPlatoonSplitMod * 200`), and when
+ * `ENABLE_SMART_LATE_GAME_OFFENSE` is enabled and smart inputs are supplied,
+ * scales platoon weight by manager IQ and reliever quality, shifts required bench
+ * edge, adds a high-leverage unfavorable-matchup trigger, and protects strong bats (`>= 80`).
+ */
+export function evaluateCpuPinchHitDecision(
+  params: CpuPinchHitDecisionInput,
+): LateGameBatterProfile | null {
   const {
     inning,
     battingRuns,
@@ -913,7 +942,12 @@ export function evaluateCpuPinchHitDecision(params: {
     availableBench,
     alreadySubbedCount,
     activePitcher,
+    managerIq,
+    leverage,
+    outs,
+    activePitcherOverall,
   } = params;
+  void outs;
 
   if (inning < 7 || availableBench.length === 0 || alreadySubbedCount >= 3) {
     return null;
@@ -924,40 +958,133 @@ export function evaluateCpuPinchHitDecision(params: {
 
   const isColdHitter =
     currentBatter.seasonAb >= 20 && currentBatter.seasonAvg < 0.215;
-  const currentOffense =
-    currentBatter.contact * 0.52 + currentBatter.power * 0.48;
+  const currentOffense = computeLateGameOffense(currentBatter);
   const isWeakBat = currentOffense < 62;
   const isFatigued = currentBatter.stamina < 65;
 
   const currentPlatoonMod = activePitcher
     ? getPlatoonSplitMod(currentBatter, activePitcher)
     : 0;
-  const currentPlatoonScore = currentPlatoonMod * PLATOON_PINCH_HIT_WEIGHT;
   const isHighLeveragePlatoonSpot =
     Boolean(activePitcher) &&
     currentPlatoonMod < 0 &&
     (runnersOnBase || scoreDiff <= 0) &&
     currentOffense < 74;
 
-  if (
-    !isColdHitter &&
-    !isWeakBat &&
-    !isFatigued &&
-    !isHighLeveragePlatoonSpot
-  ) {
-    return null;
+  const useSmartMode =
+    ENABLE_SMART_LATE_GAME_OFFENSE &&
+    (managerIq !== undefined ||
+      leverage !== undefined ||
+      activePitcherOverall !== undefined);
+
+  if (!useSmartMode) {
+    if (
+      !isColdHitter &&
+      !isWeakBat &&
+      !isFatigued &&
+      !isHighLeveragePlatoonSpot
+    ) {
+      return null;
+    }
+
+    const requiredEdge = isColdHitter || isFatigued ? 2 : isWeakBat ? 5 : 7;
+    const currentPlatoonScore = currentPlatoonMod * PLATOON_PINCH_HIT_WEIGHT;
+    const currentEffectiveScore = currentOffense + currentPlatoonScore;
+    let bestBench: LateGameBatterProfile | null = null;
+    let bestEdge = -Infinity;
+
+    for (const bench of availableBench) {
+      const benchOffense = computeLateGameOffense(bench);
+      const benchPlatoonScore = activePitcher
+        ? getPlatoonSplitMod(bench, activePitcher) * PLATOON_PINCH_HIT_WEIGHT
+        : 0;
+      const coldBonus =
+        isColdHitter && (bench.seasonAb < 15 || bench.seasonAvg >= 0.245)
+          ? 4
+          : 0;
+      const edge =
+        benchOffense + benchPlatoonScore + coldBonus - currentEffectiveScore;
+      if (edge >= requiredEdge && edge > bestEdge) {
+        bestEdge = edge;
+        bestBench = bench;
+      }
+    }
+
+    return bestBench;
   }
 
+  // Smart late-game pinch-hitting (manager IQ, leverage, pitcher quality, strong-bat protection)
+  const iq = clamp(
+    typeof managerIq === 'number' && Number.isFinite(managerIq)
+      ? managerIq
+      : 0.6,
+    0,
+    1,
+  );
+  const hasLegacyTrigger =
+    isColdHitter || isWeakBat || isFatigued || isHighLeveragePlatoonSpot;
+
+  let triggered = hasLegacyTrigger;
+  if (!triggered) {
+    const hasFavorableBenchPlatoon =
+      Boolean(activePitcher) &&
+      availableBench.some((b) => getPlatoonSplitMod(b, activePitcher) > 0);
+    const lev =
+      typeof leverage === 'number' && Number.isFinite(leverage) ? leverage : 0;
+    if (
+      currentPlatoonMod < 0 &&
+      hasFavorableBenchPlatoon &&
+      lev >= 1.3 &&
+      inning >= 7 &&
+      currentOffense < 80
+    ) {
+      // Single IQ roll only when conditions 1-5 hold and no legacy trigger fired
+      if (Math.random() < iq) {
+        triggered = true;
+      }
+    }
+  }
+  if (!triggered) return null;
+
+  let pitcherQualityAdj = 0;
+  if (
+    typeof activePitcherOverall === 'number' &&
+    Number.isFinite(activePitcherOverall)
+  ) {
+    if (activePitcherOverall >= 75) {
+      pitcherQualityAdj = clamp(
+        0.05 + ((activePitcherOverall - 75) / 15) * 0.1,
+        0.05,
+        0.15,
+      );
+    } else if (activePitcherOverall < 55) {
+      pitcherQualityAdj = -clamp(
+        0.05 + ((55 - activePitcherOverall) / 15) * 0.1,
+        0.05,
+        0.15,
+      );
+    }
+  }
+
+  const platoonWeight =
+    PLATOON_PINCH_HIT_WEIGHT * (0.7 + 0.6 * iq) * (1 + pitcherQualityAdj);
+  const baseRequiredEdge = isColdHitter || isFatigued ? 2 : isWeakBat ? 5 : 7;
+  const shiftedRequiredEdge = Math.max(1, baseRequiredEdge - (iq - 0.6) * 6);
+  // Strong-bat protection: do not pinch-hit for offense >= 80 unless fatigued or edge >= 12
   const requiredEdge =
-    isColdHitter || isFatigued ? 2 : isWeakBat ? 5 : 7;
+    currentOffense >= 80 && !isFatigued
+      ? Math.max(shiftedRequiredEdge, 12)
+      : shiftedRequiredEdge;
+
+  const currentPlatoonScore = currentPlatoonMod * platoonWeight;
   const currentEffectiveScore = currentOffense + currentPlatoonScore;
   let bestBench: LateGameBatterProfile | null = null;
   let bestEdge = -Infinity;
 
   for (const bench of availableBench) {
-    const benchOffense = bench.contact * 0.52 + bench.power * 0.48;
+    const benchOffense = computeLateGameOffense(bench);
     const benchPlatoonScore = activePitcher
-      ? getPlatoonSplitMod(bench, activePitcher) * PLATOON_PINCH_HIT_WEIGHT
+      ? getPlatoonSplitMod(bench, activePitcher) * platoonWeight
       : 0;
     const coldBonus =
       isColdHitter && (bench.seasonAb < 15 || bench.seasonAvg >= 0.245) ? 4 : 0;
@@ -970,6 +1097,132 @@ export function evaluateCpuPinchHitDecision(params: {
   }
 
   return bestBench;
+}
+
+export interface CpuPinchRunDecisionInput {
+  inning: number;
+  battingRuns: number;
+  fieldingRuns: number;
+  outs: number;
+  runnerOnFirst: LateGameBatterProfile | null;
+  runnerOnSecond: LateGameBatterProfile | null;
+  availableBench: LateGameBatterProfile[];
+  alreadySubbedCount: number;
+  alreadyPinchRan: boolean;
+  managerIq: number;
+  leverage: number;
+}
+
+export interface CpuPinchRunDecisionResult {
+  baseIndex: 0 | 1;
+  runner: LateGameBatterProfile;
+}
+
+/**
+ * Evaluates whether a CPU manager should deploy a late-game pinch-runner in the
+ * 8th+ inning of a tied or down-1 game (0–1 outs, leverage >= 1.2, max 1 pinch-run
+ * per club per game, max 3 total subs). Prefers upgrading 2B over 1B, protects
+ * catchers and strong bats (`offense >= 78`, unless tied in the 9th+), and rolls
+ * once against the batting manager's IQ (`highLeverageBullpenIq`).
+ */
+export function evaluateCpuPinchRunDecision(
+  params: CpuPinchRunDecisionInput,
+): CpuPinchRunDecisionResult | null {
+  if (!ENABLE_SMART_LATE_GAME_OFFENSE) return null;
+
+  const {
+    inning,
+    battingRuns,
+    fieldingRuns,
+    outs,
+    runnerOnFirst,
+    runnerOnSecond,
+    availableBench,
+    alreadySubbedCount,
+    alreadyPinchRan,
+    managerIq,
+    leverage,
+  } = params;
+
+  if (
+    inning < 8 ||
+    outs > 1 ||
+    !(battingRuns === fieldingRuns || fieldingRuns - battingRuns === 1) ||
+    leverage < 1.2 ||
+    alreadySubbedCount >= 3 ||
+    alreadyPinchRan ||
+    availableBench.length === 0
+  ) {
+    return null;
+  }
+
+  const isTiedNinthOrLater = inning >= 9 && battingRuns === fieldingRuns;
+
+  const findBestCandidateForRunner = (
+    targetRunner: LateGameBatterProfile | null,
+  ): LateGameBatterProfile | null => {
+    if (!targetRunner) return null;
+    if (targetRunner.speed >= 55) return null;
+    if (
+      targetRunner.position === 'C' ||
+      targetRunner.defensivePosition === 'C'
+    ) {
+      return null;
+    }
+    const runnerOffense = computeLateGameOffense(targetRunner);
+    if (runnerOffense >= 78 && !isTiedNinthOrLater) {
+      return null;
+    }
+
+    let bestCandidate: LateGameBatterProfile | null = null;
+    let bestScore = -Infinity;
+
+    for (const candidate of availableBench) {
+      if (candidate.speed < 66) continue;
+      const posMatch =
+        candidate.position === targetRunner.position ||
+        (targetRunner.defensivePosition !== undefined &&
+          candidate.position === targetRunner.defensivePosition);
+      if (candidate.defense < 40 && !posMatch) continue;
+
+      const candidateOffense = computeLateGameOffense(candidate);
+      const score =
+        candidate.speed -
+        targetRunner.speed -
+        Math.max(0, runnerOffense - candidateOffense) * 0.35;
+      if (score >= 12 && score > bestScore) {
+        bestScore = score;
+        bestCandidate = candidate;
+      }
+    }
+
+    return bestCandidate;
+  };
+
+  // Prefer 2B (baseIndex 1) first, then 1B (baseIndex 0)
+  let pick: CpuPinchRunDecisionResult | null = null;
+  const secondBaseSub = findBestCandidateForRunner(runnerOnSecond);
+  if (secondBaseSub) {
+    pick = {baseIndex: 1, runner: secondBaseSub};
+  } else {
+    const firstBaseSub = findBestCandidateForRunner(runnerOnFirst);
+    if (firstBaseSub) {
+      pick = {baseIndex: 0, runner: firstBaseSub};
+    }
+  }
+
+  if (!pick) return null;
+
+  const iq = clamp(
+    typeof managerIq === 'number' && Number.isFinite(managerIq) ? managerIq : 0,
+    0,
+    1,
+  );
+  if (Math.random() >= iq) {
+    return null;
+  }
+
+  return pick;
 }
 
 export interface DefensiveSlotCandidate {
@@ -1884,4 +2137,307 @@ export function buildActiveFielderDefCandidates(
 
 export function getPlayerDefenseSafe(p: Player): number {
   return getSafePlayerDefense(p);
+}
+
+// ============================================================================
+// DEV-ONLY SELF-CHECK FOR SMART LATE-GAME OFFENSE (NOT AUTO-RUN)
+// ============================================================================
+
+export interface SmartLateGameOffenseScenarioRates {
+  iq025Picks: number;
+  iq025RatePct: string;
+  iq100Picks: number;
+  iq100RatePct: string;
+}
+
+export interface SmartLateGameOffenseSelfCheckResult {
+  enabled: boolean;
+  rolls: number;
+  scenario1PinchRunTied9th1B: SmartLateGameOffenseScenarioRates;
+  scenario2PinchRunDown1In8th2B: SmartLateGameOffenseScenarioRates;
+  scenario3PinchHit7thBadPlatoon: SmartLateGameOffenseScenarioRates;
+}
+
+/**
+ * Dev-only verification helper (NOT auto-run on page load).
+ * Runs 1,000 rolls at `managerIq = 0.25` vs `managerIq = 1.0` across three fixed
+ * late-game scenarios and logs pick rates via `console.debug`.
+ */
+export function runSmartLateGameOffenseSelfCheck(
+  rolls = 1000,
+): SmartLateGameOffenseSelfCheckResult {
+  const safeRolls = Math.max(1, Math.round(rolls));
+  const fmtPct = (n: number) => `${((n / safeRolls) * 100).toFixed(1)}%`;
+
+  // Scenario 1: Tie game, 9th inning, 0 outs, slow non-catcher on 1B, fast bench runner
+  const slow1BRunner: LateGameBatterProfile = {
+    playerId: 'sc1_slow_1b',
+    name: 'Slow First Baseman',
+    position: '1B',
+    defensivePosition: '1B',
+    bats: 'R',
+    age: 31,
+    contact: 72,
+    power: 72,
+    speed: 40,
+    defense: 62,
+    stamina: 88,
+    overall: 71,
+    potential: 71,
+    seasonAb: 220,
+    seasonAvg: 0.268,
+  };
+  const fastBench1: LateGameBatterProfile = {
+    playerId: 'sc1_fast_bench',
+    name: 'Speedster Bench',
+    position: 'CF',
+    bats: 'L',
+    age: 24,
+    contact: 64,
+    power: 60,
+    speed: 82,
+    defense: 64,
+    stamina: 96,
+    overall: 68,
+    potential: 76,
+    seasonAb: 60,
+    seasonAvg: 0.255,
+  };
+  const sc1Lev = computeLeverageIndex({
+    inning: 9,
+    leadMargin: 0,
+    outs: 0,
+    runnersOn: 1,
+  });
+
+  // Scenario 2: Down 1 in the 8th, 1 out, slow runner on 2B, fast bench runner
+  const slow2BRunner: LateGameBatterProfile = {
+    playerId: 'sc2_slow_2b',
+    name: 'Slow Corner Outfielder',
+    position: 'LF',
+    defensivePosition: 'LF',
+    bats: 'R',
+    age: 30,
+    contact: 70,
+    power: 70,
+    speed: 42,
+    defense: 58,
+    stamina: 85,
+    overall: 69,
+    potential: 69,
+    seasonAb: 200,
+    seasonAvg: 0.26,
+  };
+  const fastBench2: LateGameBatterProfile = {
+    playerId: 'sc2_fast_bench',
+    name: 'Fast Utility Bench',
+    position: '2B',
+    bats: 'S',
+    age: 25,
+    contact: 62,
+    power: 58,
+    speed: 80,
+    defense: 62,
+    stamina: 95,
+    overall: 66,
+    potential: 74,
+    seasonAb: 55,
+    seasonAvg: 0.25,
+  };
+  const sc2Lev = computeLeverageIndex({
+    inning: 8,
+    leadMargin: 1,
+    outs: 1,
+    runnersOn: 1,
+  });
+
+  // Scenario 3: 7th inning, tie game, high leverage (>= 1.3), solid batter (offense 74, bad platoon) vs elite reliever (82 OVR)
+  const solidBatterBadPlatoon: LateGameBatterProfile = {
+    playerId: 'sc3_solid_lhb',
+    name: 'Solid Lefty Bat',
+    position: 'RF',
+    defensivePosition: 'RF',
+    bats: 'L',
+    age: 28,
+    contact: 74,
+    power: 74,
+    speed: 60,
+    defense: 64,
+    stamina: 90,
+    overall: 74,
+    potential: 76,
+    seasonAb: 210,
+    seasonAvg: 0.271,
+  };
+  const platoonBenchBat: LateGameBatterProfile = {
+    playerId: 'sc3_platoon_rhb',
+    name: 'Righty Platoon Bench',
+    position: 'RF',
+    bats: 'R',
+    age: 27,
+    contact: 74,
+    power: 74,
+    speed: 58,
+    defense: 62,
+    stamina: 96,
+    overall: 73,
+    potential: 75,
+    seasonAb: 85,
+    seasonAvg: 0.265,
+  };
+  const sc3Lev = computeLeverageIndex({
+    inning: 7,
+    leadMargin: 0,
+    outs: 1,
+    runnersOn: 1,
+  });
+
+  const countPicks = (fn: () => boolean): number => {
+    let hits = 0;
+    for (let i = 0; i < safeRolls; i++) {
+      if (fn()) hits += 1;
+    }
+    return hits;
+  };
+
+  const s1Low = countPicks(() =>
+    Boolean(
+      evaluateCpuPinchRunDecision({
+        inning: 9,
+        battingRuns: 3,
+        fieldingRuns: 3,
+        outs: 0,
+        runnerOnFirst: slow1BRunner,
+        runnerOnSecond: null,
+        availableBench: [fastBench1],
+        alreadySubbedCount: 0,
+        alreadyPinchRan: false,
+        managerIq: 0.25,
+        leverage: sc1Lev,
+      }),
+    ),
+  );
+  const s1High = countPicks(() =>
+    Boolean(
+      evaluateCpuPinchRunDecision({
+        inning: 9,
+        battingRuns: 3,
+        fieldingRuns: 3,
+        outs: 0,
+        runnerOnFirst: slow1BRunner,
+        runnerOnSecond: null,
+        availableBench: [fastBench1],
+        alreadySubbedCount: 0,
+        alreadyPinchRan: false,
+        managerIq: 1.0,
+        leverage: sc1Lev,
+      }),
+    ),
+  );
+
+  const s2Low = countPicks(() =>
+    Boolean(
+      evaluateCpuPinchRunDecision({
+        inning: 8,
+        battingRuns: 2,
+        fieldingRuns: 3,
+        outs: 1,
+        runnerOnFirst: null,
+        runnerOnSecond: slow2BRunner,
+        availableBench: [fastBench2],
+        alreadySubbedCount: 0,
+        alreadyPinchRan: false,
+        managerIq: 0.25,
+        leverage: sc2Lev,
+      }),
+    ),
+  );
+  const s2High = countPicks(() =>
+    Boolean(
+      evaluateCpuPinchRunDecision({
+        inning: 8,
+        battingRuns: 2,
+        fieldingRuns: 3,
+        outs: 1,
+        runnerOnFirst: null,
+        runnerOnSecond: slow2BRunner,
+        availableBench: [fastBench2],
+        alreadySubbedCount: 0,
+        alreadyPinchRan: false,
+        managerIq: 1.0,
+        leverage: sc2Lev,
+      }),
+    ),
+  );
+
+  const s3Low = countPicks(() =>
+    Boolean(
+      evaluateCpuPinchHitDecision({
+        inning: 7,
+        battingRuns: 3,
+        fieldingRuns: 3,
+        runnersOnBase: true,
+        currentBatter: solidBatterBadPlatoon,
+        availableBench: [platoonBenchBat],
+        alreadySubbedCount: 0,
+        activePitcher: {throws: 'L'},
+        managerIq: 0.25,
+        leverage: sc3Lev,
+        outs: 1,
+        activePitcherOverall: 82,
+      }),
+    ),
+  );
+  const s3High = countPicks(() =>
+    Boolean(
+      evaluateCpuPinchHitDecision({
+        inning: 7,
+        battingRuns: 3,
+        fieldingRuns: 3,
+        runnersOnBase: true,
+        currentBatter: solidBatterBadPlatoon,
+        availableBench: [platoonBenchBat],
+        alreadySubbedCount: 0,
+        activePitcher: {throws: 'L'},
+        managerIq: 1.0,
+        leverage: sc3Lev,
+        outs: 1,
+        activePitcherOverall: 82,
+      }),
+    ),
+  );
+
+  const result: SmartLateGameOffenseSelfCheckResult = {
+    enabled: ENABLE_SMART_LATE_GAME_OFFENSE,
+    rolls: safeRolls,
+    scenario1PinchRunTied9th1B: {
+      iq025Picks: s1Low,
+      iq025RatePct: fmtPct(s1Low),
+      iq100Picks: s1High,
+      iq100RatePct: fmtPct(s1High),
+    },
+    scenario2PinchRunDown1In8th2B: {
+      iq025Picks: s2Low,
+      iq025RatePct: fmtPct(s2Low),
+      iq100Picks: s2High,
+      iq100RatePct: fmtPct(s2High),
+    },
+    scenario3PinchHit7thBadPlatoon: {
+      iq025Picks: s3Low,
+      iq025RatePct: fmtPct(s3Low),
+      iq100Picks: s3High,
+      iq100RatePct: fmtPct(s3High),
+    },
+  };
+
+  console.debug('[Smart Late-Game Offense Self-Check]', result);
+  return result;
+}
+
+if (typeof globalThis !== 'undefined') {
+  (
+    globalThis as typeof globalThis & {
+      runSmartLateGameOffenseSelfCheck?: typeof runSmartLateGameOffenseSelfCheck;
+    }
+  ).runSmartLateGameOffenseSelfCheck = runSmartLateGameOffenseSelfCheck;
 }

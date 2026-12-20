@@ -139,17 +139,9 @@ export function getTeamPayroll(team: Team): number {
   return round1(total);
 }
 
-export function getTeamStaffAnnualPayroll(team: Team): number {
-  if (!team.staff) return 0;
-  const members = [
-    team.staff.manager,
-    team.staff.hittingCoach,
-    team.staff.pitchingCoach,
-    team.staff.medicalTrainer,
-    team.staff.headScout,
-  ];
-  const sum = members.reduce((acc, s) => acc + (s?.salary ?? 0), 0);
-  return round1(sum);
+export function getTeamStaffAnnualPayroll(_team: Team): number {
+  // Staff are paid via Training Points (TP) and have zero annual CR payroll.
+  return 0;
 }
 
 export function getCapacityForSeatingLevel(level: number): number {
@@ -1364,7 +1356,7 @@ export function processDailyLeagueOperatingCosts(
   for (const tid of state.teamOrder) {
     const team = state.teams[tid];
     if (!team) continue;
-    const annualPayroll = getTeamPayroll(team) + getTeamStaffAnnualPayroll(team);
+    const annualPayroll = getTeamPayroll(team);
     const annualUpkeep = getAnnualFacilityUpkeepM(team.ballparkState);
     const dailyPayroll = annualPayroll / seasonDays;
     const dailyUpkeep = annualUpkeep / seasonDays;

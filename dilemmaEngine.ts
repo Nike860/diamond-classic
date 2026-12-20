@@ -1399,7 +1399,6 @@ function buildFireCoachDemandsDilemma(state: SeasonState): DilemmaEvent | null {
     targetRole === 'PITCHING_COACH'
       ? `${m.eraStr} team ERA (${m.whipStr} WHIP)`
       : `${m.opsStr} team OPS (${m.avgStr} AVG)`;
-  const buyoutM = round1(clampNum(coach.salary * 0.35, 0.4, 0.8));
   const coachSent = getSafeStaffFanSentiment(coach);
   const tier = getStaffFanSentimentTier(coachSent);
 
@@ -1422,7 +1421,6 @@ function buildFireCoachDemandsDilemma(state: SeasonState): DilemmaEvent | null {
     subjectStaffRole: targetRole,
     meta: {
       targetRole,
-      buyoutM,
       baselineStat:
         targetRole === 'PITCHING_COACH'
           ? Number(m.teamEra.toFixed(2))
@@ -1444,10 +1442,9 @@ function buildFireCoachDemandsDilemma(state: SeasonState): DilemmaEvent | null {
       {
         key: 'B',
         title: `Fire & Replace ${roleLabel} Mid-Season`,
-        description: `Pay the ${formatCreditsM(buyoutM)} buyout and hire a fresh ${roleLabel} immediately — fans cheer decisive action, though loyal veterans are rattled.`,
+        description: `Dismiss ${coach.name} and hire a fresh ${roleLabel} immediately — fans cheer decisive action, though loyal veterans are rattled.`,
         tags: [
           {label: '+10% FAN APPROVAL', tone: 'emerald'},
-          {label: `-${formatCreditsM(buyoutM)} BUYOUT`, tone: 'crimson'},
           {label: 'NEW HIRE (62% FANS)', tone: 'info'},
           {label: '-8% VET / -6% TEAM MORALE', tone: 'crimson'},
         ],
@@ -1554,7 +1551,6 @@ function buildMedicalStaffScrutinyDilemma(
   const injuredPlayers = team.roster.filter((p) => isPlayerInjured(p));
   const trainerSent = getSafeStaffFanSentiment(trainer);
   const tier = getStaffFanSentimentTier(trainerSent);
-  const buyoutM = round1(clampNum(trainer.salary * 0.35, 0.4, 0.7));
 
   const ilSummary =
     injuredPlayers.length > 0
@@ -1576,7 +1572,6 @@ function buildMedicalStaffScrutinyDilemma(
     speakerTitle: `Head Trainer · Grade ${trainer.grade} · ${tier.shortLabel}`,
     subjectStaffRole: 'MEDICAL_TRAINER',
     meta: {
-      buyoutM,
       ilCount: m.plbIlCount,
     },
     choices: [
@@ -1606,9 +1601,9 @@ function buildMedicalStaffScrutinyDilemma(
       {
         key: 'C',
         title: 'Dismiss & Replace Head Trainer Mid-Season',
-        description: `Pay the ${formatCreditsM(buyoutM)} buyout and hire a new Head Trainer immediately (60% fresh Fan Sentiment), with a mild veteran morale dip.`,
+        description:
+          'Dismiss the Head Trainer and hire a new one immediately (60% fresh Fan Sentiment), with a mild veteran morale dip.',
         tags: [
-          {label: `-${formatCreditsM(buyoutM)} BUYOUT`, tone: 'crimson'},
           {label: '+8% FAN APPROVAL', tone: 'emerald'},
           {label: 'NEW HIRE (60% FANS)', tone: 'info'},
           {label: '-5% VET MORALE', tone: 'crimson'},
@@ -2324,7 +2319,6 @@ function buildFollowUpDilemma(
         : m.teamOps >= 0.73 || m.teamOps >= baseline + 0.018;
     const liveStat =
       role === 'PITCHING_COACH' ? `${m.eraStr} team ERA` : `${m.opsStr} team OPS`;
-    const buyoutM = round1(clampNum(coach.salary * 0.35, 0.4, 0.8));
 
     if (improved) {
       return {
@@ -2396,15 +2390,14 @@ function buildFollowUpDilemma(
       speakerName: coach.name,
       speakerTitle: `${roleLabel} · Hot Seat Review`,
       subjectStaffRole: role,
-      meta: {targetRole: role, buyoutM},
+      meta: {targetRole: role},
       choices: [
         {
           key: 'A',
           title: `Fire & Replace ${coach.name} Now`,
-          description: `Pay the ${formatCreditsM(buyoutM)} buyout and install a fresh ${roleLabel} immediately (62% Fan Sentiment).`,
+          description: `Dismiss ${coach.name} and install a fresh ${roleLabel} immediately (62% Fan Sentiment).`,
           tags: [
             {label: '+10% FAN APPROVAL', tone: 'emerald'},
-            {label: `-${formatCreditsM(buyoutM)} BUYOUT`, tone: 'crimson'},
             {label: 'REPLACED MID-SEASON', tone: 'info'},
           ],
         },
@@ -3488,7 +3481,6 @@ export function resolveActiveDilemma(
       const roleLabel =
         targetRole === 'PITCHING_COACH' ? 'Pitching Coach' : 'Hitting Coach';
       const coachName = coach?.name ?? ev.speakerName;
-      const buyoutM = round1(Number(ev.meta?.buyoutM ?? 0.5));
 
       if (choiceKey === 'A') {
         moraleD = 4;
@@ -3500,7 +3492,6 @@ export function resolveActiveDilemma(
       } else if (choiceKey === 'B') {
         fanD = 10;
         moraleD = -6;
-        applyCashDelta(team, -buyoutM, deltas, 'Buyout');
         applyVeteranRosterMoraleDelta(team, -8, deltas);
         const {hired} = replaceStaffMemberMidSeason(state, targetRole, 62);
         deltas.push({label: 'Replaced Mid-Season', tone: 'gold'});
@@ -3512,7 +3503,7 @@ export function resolveActiveDilemma(
         }
         styleAdds.fanPleaser = 2;
         styleAdds.ruthless = 1;
-        outcomeText = `GM takes action! You fired ${coachName} (${formatCreditsM(buyoutM)} buyout) and immediately hired ${roleLabel} ${hired?.name ?? 'a fresh replacement'} (Grade ${hired?.grade ?? 64}, fresh 62% Fan Sentiment). Fans cheered (+10% Fan Approval), while loyal veterans took a temporary morale dip (-8% Veteran Morale, -6% Team Morale).`;
+        outcomeText = `GM takes action! You fired ${coachName} and immediately hired ${roleLabel} ${hired?.name ?? 'a fresh replacement'} (Grade ${hired?.grade ?? 64}, fresh 62% Fan Sentiment). Fans cheered (+10% Fan Approval), while loyal veterans took a temporary morale dip (-8% Veteran Morale, -6% Team Morale).`;
       } else {
         ownerD = 4;
         fanD = 3;
@@ -3569,7 +3560,6 @@ export function resolveActiveDilemma(
     case 'STAFF_MEDICAL_SCRUTINY': {
       const trainer = team.staff?.medicalTrainer;
       const trainerName = trainer?.name ?? ev.speakerName;
-      const buyoutM = round1(Number(ev.meta?.buyoutM ?? 0.5));
 
       if (choiceKey === 'A') {
         fanD = -10;
@@ -3610,7 +3600,6 @@ export function resolveActiveDilemma(
         outcomeText = `Your 350K CR external sports-science audit & rehab upgrade energized the fanbase (+10% Fan Approval, +14% Trainer Fan Sentiment), upgraded ${trainerName}'s Grade by +3${trimmedCount > 0 ? `, and trimmed 2 days off ${trimmedCount} active IL ${trimmedCount === 1 ? 'stint' : 'stints'}` : ''}!`;
       } else {
         fanD = 8;
-        applyCashDelta(team, -buyoutM, deltas, 'Buyout');
         applyVeteranRosterMoraleDelta(team, -5, deltas);
         const {hired} = replaceStaffMemberMidSeason(state, 'MEDICAL_TRAINER', 60);
         deltas.push({label: 'Replaced Mid-Season', tone: 'gold'});
@@ -3622,7 +3611,7 @@ export function resolveActiveDilemma(
         }
         styleAdds.ruthless = 1;
         styleAdds.fanPleaser = 1;
-        outcomeText = `You dismissed Head Trainer ${trainerName} (${formatCreditsM(buyoutM)} buyout) and hired ${hired?.name ?? 'a new Head Trainer'} (Grade ${hired?.grade ?? 64}, fresh 60% Fan Sentiment). Fans welcomed the reset (+8% Fan Approval), with a minor -5% veteran morale dip.`;
+        outcomeText = `You dismissed Head Trainer ${trainerName} and hired ${hired?.name ?? 'a new Head Trainer'} (Grade ${hired?.grade ?? 64}, fresh 60% Fan Sentiment). Fans welcomed the reset (+8% Fan Approval), with a minor -5% veteran morale dip.`;
       }
       break;
     }
@@ -3676,11 +3665,9 @@ export function resolveActiveDilemma(
       const coach = getStaffByRole(team.staff, role);
       const roleLabel = STAFF_ROLE_META[role]?.title ?? 'Coach';
       const coachName = coach?.name ?? ev.speakerName;
-      const buyoutM = round1(Number(ev.meta?.buyoutM ?? 0.5));
       if (choiceKey === 'A') {
         fanD = 10;
         moraleD = -4;
-        applyCashDelta(team, -buyoutM, deltas, 'Buyout');
         const {hired} = replaceStaffMemberMidSeason(state, role, 62);
         deltas.push({label: 'Replaced Mid-Season', tone: 'gold'});
         if (hired) {
@@ -3691,7 +3678,7 @@ export function resolveActiveDilemma(
         }
         styleAdds.fanPleaser = 2;
         styleAdds.ruthless = 1;
-        outcomeText = `After the notice period expired without a turnaround, you fired ${coachName} (${formatCreditsM(buyoutM)} buyout) and hired ${roleLabel} ${hired?.name ?? 'a replacement'} (+10% Fan Approval).`;
+        outcomeText = `After the notice period expired without a turnaround, you fired ${coachName} and hired ${roleLabel} ${hired?.name ?? 'a replacement'} (+10% Fan Approval).`;
       } else if (choiceKey === 'B') {
         fanD = -8;
         applyStaffMoralePill(coach, 10, deltas);

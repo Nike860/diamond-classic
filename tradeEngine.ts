@@ -42,6 +42,7 @@ import {
   round1,
 } from './franchiseEngine';
 import {applyGMPerceptionDelta, getPerceptionTier} from './gmCareerEngine';
+import {recordStarDeparture} from './rivalryEngine';
 import {isPlayerInjured} from './staffEngine';
 import {
   clampFanSentiment,
@@ -2676,6 +2677,9 @@ export function executeTradeProposal(
     movePlayerBetweenClubs(p, userTeam, partnerTeam);
     // Fresh start with new fanbase
     p.fanSentiment = clampFanSentiment(55 + Math.round((p.overall - 66) * 0.7));
+    try {
+      recordStarDeparture(state, p, userTeam.id, partnerTeam.id, 'TRADE');
+    } catch {}
   }
   for (const p of partnerPlayersToSend) {
     movePlayerBetweenClubs(p, partnerTeam, userTeam);
@@ -2683,6 +2687,9 @@ export function executeTradeProposal(
     p.fanSentiment = clampFanSentiment(
       62 + Math.round(Math.max(0, p.overall - 68) * 1.0) - (p.badContractFlag ? 10 : 0),
     );
+    try {
+      recordStarDeparture(state, p, partnerTeam.id, userTeam.id, 'TRADE');
+    } catch {}
   }
 
   // 2. Transfer Draft Pick ownership
@@ -3007,10 +3014,16 @@ export function executeAiToAiTrade(
   for (const p of teamAPlayers) {
     movePlayerBetweenClubs(p, teamA, teamB);
     p.fanSentiment = clampFanSentiment(58 + Math.round((p.overall - 66) * 0.7));
+    try {
+      recordStarDeparture(state, p, teamA.id, teamB.id, 'TRADE');
+    } catch {}
   }
   for (const p of teamBPlayers) {
     movePlayerBetweenClubs(p, teamB, teamA);
     p.fanSentiment = clampFanSentiment(58 + Math.round((p.overall - 66) * 0.7));
+    try {
+      recordStarDeparture(state, p, teamB.id, teamA.id, 'TRADE');
+    } catch {}
   }
   for (const pk of teamAPicks) pk.ownerTeamId = teamB.id;
   for (const pk of teamBPicks) pk.ownerTeamId = teamA.id;

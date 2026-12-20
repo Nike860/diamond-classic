@@ -148,17 +148,22 @@ export interface StaffMember {
   name: string;
   age: number; // 35..68
   grade: number; // 0..100 integer
-  salary: number; // annual salary in M CR (e.g. 0.8..6.5)
-  yearsRemaining: number; // 0..5 (0 when expired or vacant)
-  signedSeason: number;
+  /** @deprecated Staff use Training Points (TP) instead of CR salaries. Always hydrated to 0. */
+  salary?: number;
+  /** @deprecated Staff no longer use contracts. Always hydrated to 0. */
+  yearsRemaining?: number;
+  /** @deprecated Staff no longer use contracts. */
+  signedSeason?: number;
   ethnicity?: PlayerEthnicity;
   portraitSeed?: number;
   specialty?: string;
-  investmentsCount?: number; // number of Invest/Upgrade sessions completed
-  demandBonus?: number; // cumulative future annual salary premium in M CR from upgrades
-  contractExpired?: boolean; // true at season end when yearsRemaining reaches 0
-  vacant?: boolean; // true when user chooses Let Walk and hasn't hired a replacement yet
-  fanSentiment?: number; // 0..100 crowd sentiment (decoupled from grade, salary, morale)
+  investmentsCount?: number; // number of TP upgrades completed (level = Math.min(5, 1 + investmentsCount))
+  /** @deprecated Staff no longer use contract demand bonuses. Always hydrated to 0. */
+  demandBonus?: number;
+  /** @deprecated Staff no longer expire. Always hydrated to false. */
+  contractExpired?: boolean;
+  vacant?: boolean; // true when role is unfilled and awaiting a hire from the Staff Market
+  fanSentiment?: number; // 0..100 crowd sentiment (decoupled from grade, morale)
   morale?: number; // 0..100 staff loyalty / morale
   fanPulse?: string; // dynamic, data-driven 1-line crowd summary
 }
@@ -385,6 +390,9 @@ export interface Player {
   awards?: PlayerAwards;
   potgAwards?: number; // Player of the Game awards earned this PLB season (resets each season)
   careerPotgAwards?: number; // Cumulative career PLB Player of the Game awards
+  hitStreak?: number;
+  hitStreakBest?: number;
+  gamesPlayedStreak?: number;
 }
 
 export interface HomeAttendanceRecord {
@@ -1458,6 +1466,74 @@ export interface SeasonState {
   monthlyAwardSnapshots?: Record<string, PlayerPeriodStatSnapshot>;
   lastWeeklyAwardDay?: number;
   awardedMonthsThisSeason?: string[];
+  trainingPoints?: TrainingPointsState;
+}
+
+// ============================================================================
+// TRAINING POINTS (TP) & DAILY / WEEKLY / SEASON TASKS TYPES
+// ============================================================================
+
+export type TaskScope = 'DAILY' | 'WEEKLY' | 'SEASON';
+
+export type DailyTaskId =
+  | 'LOGIN_BONUS'
+  | 'PLAY_GAMES'
+  | 'HOME_RUNS'
+  | 'STRIKEOUTS'
+  | 'COMPLETE_ALL';
+
+export type WeeklyTaskId =
+  | 'W_WINS'
+  | 'W_HOME_RUNS'
+  | 'W_STRIKEOUTS'
+  | 'W_DAILY_ALL_DAYS';
+
+export type SeasonTaskId =
+  | 'S_WINS'
+  | 'S_HOME_RUNS'
+  | 'S_STRIKEOUTS'
+  | 'S_PLAYOFFS'
+  | 'S_DIVISION'
+  | 'S_CHAMPIONSHIP';
+
+export type AnyTaskId = DailyTaskId | WeeklyTaskId | SeasonTaskId;
+
+export interface TrainingPointLogEntry {
+  label: string;
+  delta: number;
+  at: string;
+}
+
+export interface ScopedTaskEntry<TId extends string = string> {
+  id: TId;
+  target: number;
+  progress: number;
+  rewardTP: number;
+  completed: boolean;
+  claimed: boolean;
+}
+
+export interface TrainingPointsScopedState<TId extends string = string> {
+  key: string;
+  tasks: Array<ScopedTaskEntry<TId>>;
+}
+
+export type DailyTaskEntry = ScopedTaskEntry<DailyTaskId>;
+
+export interface TrainingPointsDailyState {
+  dayKey: string;
+  tasks: DailyTaskEntry[];
+}
+
+export interface TrainingPointsState {
+  balance: number;
+  lifetimeEarned: number;
+  lifetimeSpent: number;
+  refreshesThisSeason: number;
+  log: TrainingPointLogEntry[];
+  daily?: TrainingPointsDailyState;
+  weekly?: TrainingPointsScopedState<WeeklyTaskId>;
+  season?: TrainingPointsScopedState<SeasonTaskId>;
 }
 
 // ============================================================================
@@ -1922,12 +1998,18 @@ export type GameMomentCategory =
   | 'EXTRA_INNINGS'
   | 'PITCHING_GEM'
   | 'SLUGGER_NIGHT'
-  | 'MILESTONE';
+  | 'MILESTONE'
+  | 'DIVISION_SHOWDOWN'
+  | 'REVENGE_GAME'
+  | 'SERIES_SWEEP'
+  | 'PLAYOFF_REMATCH'
+  | 'MILESTONE_WATCH';
 
 export interface LeagueWireItem {
   id: string;
   kind: LeagueWireItemKind;
   dayIndex: number;
+  seasonYear?: number;
   dateStr: string;
   headline: string;
   subheadline: string;
@@ -1936,6 +2018,10 @@ export interface LeagueWireItem {
   offerId?: string;
   interviewId?: string;
   powerRankingsId?: string;
+  rivalryHeat?: number;
+  rivalryPairKey?: string;
+  rivalryInvolvesUser?: boolean;
+  involvedTeamIds?: string[];
   tradeSideA?: {
     teamId: string;
     teamCode: string;
@@ -1976,11 +2062,13 @@ export interface LeagueWireItem {
     category: GameMomentCategory;
     badgeLabel: string;
     teamId: string;
+    secondaryTeamId?: string;
     teamCode: string;
     teamName: string;
     teamColor: string;
     opponentCode?: string;
     gameId?: string;
+    seriesId?: string;
     playerId?: string;
     playerName?: string;
     managerName?: string;
@@ -2044,6 +2132,50 @@ export interface ExpiringContractsNotification {
   dismissed?: boolean;
 }
 
+export type RivalryStarDepartureReason = 'TRADE' | 'FA_SIGNING';
+
+export interface RivalryStarDeparture {
+  playerId: string;
+  playerName: string;
+  position: Position;
+  overall: number;
+  fromTeamId: string;
+  toTeamId: string;
+  pairKey: string;
+  reason: RivalryStarDepartureReason;
+  seasonYear: number;
+  dayIndex: number;
+}
+
+export interface RivalryPlayoffMeeting {
+  id: string;
+  seriesId: string;
+  seasonYear: number;
+  round: PostseasonRound;
+  winnerId: string;
+  loserId: string;
+  winnerWins: number;
+  loserWins: number;
+  pairKey: string;
+}
+
+export interface RivalrySeasonSeriesRecord {
+  seasonYear: number;
+  teamAId: string;
+  teamBId: string;
+  teamAWins: number;
+  teamBWins: number;
+  gamesPlayed: number;
+  lastSweepWinnerId?: string;
+  lastSweepDayIndex?: number;
+}
+
+export interface RivalryLedger {
+  starDepartures: RivalryStarDeparture[];
+  playoffMeetings: RivalryPlayoffMeeting[];
+  seasonSeries: Record<string, RivalrySeasonSeriesRecord>;
+}
+
 export interface LeagueWireState {
   items: LeagueWireItem[];
   incomingOffers: IncomingTradeOffer[];
@@ -2070,6 +2202,7 @@ export interface LeagueWireState {
   readInboxAlertIds?: string[];
   injuryReturnNotifications?: InjuryReturnNotification[];
   expiringContractsNotifications?: ExpiringContractsNotification[];
+  rivalry?: RivalryLedger;
 }
 
 // ============================================================================
@@ -2124,6 +2257,36 @@ export interface LiveRunner {
   isGhostRunner?: boolean;
 }
 
+export interface LiveMilestoneWatchItem {
+  key: string;
+  label: string;
+  stat: 'HR' | 'H' | 'RBI' | 'W' | 'SO' | 'SV';
+  mark: number;
+}
+
+export interface LiveMilestoneWatch {
+  baseline: {
+    HR?: number;
+    H?: number;
+    RBI?: number;
+    W?: number;
+    SO?: number;
+    SV?: number;
+    hitStreak?: number;
+    gamesPlayedStreak?: number;
+  };
+  items: LiveMilestoneWatchItem[];
+}
+
+export interface PlayMilestoneEvent {
+  key: string;
+  playerId: string;
+  playerName: string;
+  stat: 'HR' | 'H' | 'RBI' | 'W' | 'SO' | 'SV';
+  mark: number;
+  label: string;
+}
+
 export interface LiveBatterLine {
   playerId: string;
   name: string;
@@ -2167,6 +2330,7 @@ export interface LiveBatterLine {
   fanSentiment?: number;
   injuredDays?: number;
   injuryType?: string;
+  milestoneWatch?: LiveMilestoneWatch;
 }
 
 export interface LiveBenchPlayer {
@@ -2195,6 +2359,7 @@ export interface LiveBenchPlayer {
   seasonAvgNum: number;
   fanSentiment: number;
   used: boolean;
+  milestoneWatch?: LiveMilestoneWatch;
 }
 
 export interface LivePitcherLine {
@@ -2213,6 +2378,7 @@ export interface LivePitcherLine {
   movement?: number;
   stamina: number;
   defense?: number;
+  overall?: number;
   isStarter: boolean;
   outs: number;
   h: number;
@@ -2247,6 +2413,7 @@ export interface LivePitcherLine {
   inningBaserunnersAllowed?: number; // H + BB + HBP allowed in the current half-inning
   injuredDays?: number;
   injuryType?: string;
+  milestoneWatch?: LiveMilestoneWatch;
 }
 
 export interface BullpenOption {
@@ -2276,10 +2443,12 @@ export interface BullpenOption {
   used: boolean;
   injuredDays?: number;
   injuryType?: string;
+  milestoneWatch?: LiveMilestoneWatch;
 }
 
 export type BigMomentKind =
   | 'WALK_OFF'
+  | 'MILESTONE'
   | 'GRAND_SLAM'
   | 'HOME_RUN'
   | 'TEN_STRIKEOUTS'
@@ -2337,6 +2506,7 @@ export interface PlayByPlayEntry {
     | 'cheer_fan_favorite';
   crowdReactionTag?: string;
   bigMomentContext?: PlayBigMomentContext;
+  milestoneEvent?: PlayMilestoneEvent;
 }
 
 export interface LiveFielderInfo {
@@ -2428,6 +2598,8 @@ export interface LiveGameState {
   homeDefSubInning?: number;
   awayBlowoutSubbed?: boolean;
   homeBlowoutSubbed?: boolean;
+  awayPinchRan?: boolean;
+  homePinchRan?: boolean;
   awayStaffGrades?: {
     manager: number;
     hittingCoach: number;
@@ -2458,4 +2630,5 @@ export interface LiveGameState {
   lastBannerText: string;
   lastBannerTone: 'neutral' | 'emerald' | 'crimson' | 'gold';
   playerOfTheGame?: PlayerOfTheGameSummary;
+  celebratedMilestoneKeys?: string[];
 }

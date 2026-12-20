@@ -27,6 +27,7 @@ import {
   evaluateCpuBlowoutYouthSub,
   evaluateCpuDefensiveReplacement,
   evaluateCpuPinchHitDecision,
+  evaluateCpuPinchRunDecision,
   getPlayerDefenseSafe,
   hydrateSeasonAiManager,
   isPitcherPlayer,
@@ -94,10 +95,8 @@ import {
   hydrateSeasonHistoryAndRecords,
 } from './historyAndRecordsEngine';
 import {
-  autoResolveUnresolvedUserStaff,
   computeStaffModifiers,
   createNeutralStaff,
-  ensureStartingStaffExpirations,
   generateStaffMarket,
   generateTeamStaff,
   getTeamStaffList,
@@ -105,7 +104,7 @@ import {
   maybeRollRelieverOveruseInjury,
   processDailyInjuriesAndRecovery,
   processDailyMlbDevelopmentTicks,
-  processEndOfSeasonStaffContracts,
+  processEndOfSeasonStaffChanges,
   recalcPlayerOverall,
 } from './staffEngine';
 import {
@@ -167,6 +166,20 @@ import {
   publishLeagueAlertToWire,
   resetLeagueWireForNewSeason,
 } from './leagueWireEngine';
+import {
+  recordGameStreaks,
+  resetPlayerSeasonStreaks,
+} from './careerMilestoneEngine';
+import {
+  ensureSeasonTasks,
+  ensureTrainingPoints,
+  recordGameForTasks,
+  recordSeasonMilestone,
+} from './trainingPointsEngine';
+import {
+  recordPlayoffSeriesResult,
+  snapshotSeasonSeries,
+} from './rivalryEngine';
 import {
   advanceDraftPicksForNextSeason,
   generateInitialDraftPicks,
@@ -245,6 +258,7 @@ import type {
   BoxScorePitcherLine,
   CalendarDay,
   DilemmaEvent,
+  FieldPosition,
   GameHighlightTag,
   ParkFactors,
   PitchingStats,
@@ -2139,6 +2153,8 @@ export function simulateGame(
   const homeExitedBatLines: ActiveBatterLine[] = [];
   let awayPinchHitCount = 0;
   let homePinchHitCount = 0;
+  let awayPinchRan = false;
+  let homePinchRan = false;
   let awayDefSubInning = -1;
   let homeDefSubInning = -1;
   let awayBlowoutSubbed = false;
@@ -2227,10 +2243,24 @@ export function simulateGame(
     );
   };
 
-  const toLateBatterProfile = (p: Player) => ({
+  const findAssignedSimFieldPos = (
+    defMap: typeof awayDefAssignments,
+    playerId: string,
+  ): FieldPosition | undefined => {
+    for (const pos of Object.keys(defMap) as FieldPosition[]) {
+      if (defMap[pos] === playerId) return pos;
+    }
+    return undefined;
+  };
+
+  const toLateBatterProfile = (
+    p: Player,
+    defMap?: typeof awayDefAssignments,
+  ) => ({
     playerId: p.id,
     name: p.name,
     position: p.position,
+    defensivePosition: defMap ? findAssignedSimFieldPos(defMap, p.id) : undefined,
     bats: p.bats,
     age: p.age,
     contact: p.contact,
@@ -2650,7 +2680,7 @@ export function simulateGame(
             age: l.player.age,
             stamina: typeof l.player.stamina === 'number' ? l.player.stamina : 100,
           })),
-          availableBench: availBench.map(toLateBatterProfile),
+          availableBench: availBench.map((b) => toLateBatterProfile(b)),
         });
         if (youthMove) {
           const inPlayer = availBench.find(
@@ -2732,32 +2762,140 @@ export function simulateGame(
       const curBatIdx = isTop ? awayBatIdx : homeBatIdx;
       const slotIdx = curBatIdx % batLines.length;
 
-      // Late-Game CPU Pinch-Hitter Check (7th+ inning, close game <= 2 runs)
+      // Late-Game CPU Offense Decisions (Pinch-Runner BEFORE Pinch-Hitter — CPU clubs ONLY!)
       if (
         !options.isExhibition &&
         inning >= 7 &&
         battingTeam.id !== options.userTeamId
       ) {
         const battingIsAway = isTop;
-        const availBench = getAvailableBenchForSim(battingIsAway);
-        const phPick = evaluateCpuPinchHitDecision({
-          inning,
-          battingRuns: battingIsAway ? awayRuns : homeRuns,
-          fieldingRuns: battingIsAway ? homeRuns : awayRuns,
-          runnersOnBase: Boolean(bases[0] || bases[1] || bases[2]),
-          currentBatter: toLateBatterProfile(batLines[slotIdx].player),
-          availableBench: availBench.map(toLateBatterProfile),
-          alreadySubbedCount: battingIsAway
-            ? awayPinchHitCount
-            : homePinchHitCount,
-          activePitcher: pitcherLine.player,
-        });
-        if (phPick) {
-          const inPlayer = availBench.find((b) => b.id === phPick.playerId);
-          if (inPlayer) {
-            applySimBatterSub(battingIsAway, slotIdx, inPlayer);
-            if (battingIsAway) awayPinchHitCount += 1;
-            else homePinchHitCount += 1;
+        const batRuns = battingIsAway ? awayRuns : homeRuns;
+        const fldRuns = battingIsAway ? homeRuns : awayRuns;
+        const runnersOn =
+          (bases[0] ? 1 : 0) + (bases[1] ? 1 : 0) + (bases[2] ? 1 : 0);
+        let cachedBatManagerIq: number | undefined;
+        let cachedLeverage: number | undefined;
+        const getBatManagerIq = () => {
+          if (cachedBatManagerIq === undefined) {
+            cachedBatManagerIq = battingIsAway
+              ? awayStaffMods.highLeverageBullpenIq
+              : homeStaffMods.highLeverageBullpenIq;
+          }
+          return cachedBatManagerIq;
+        };
+        const getPaLeverage = () => {
+          if (cachedLeverage === undefined) {
+            cachedLeverage = computeLeverageIndex({
+              inning,
+              leadMargin: fldRuns - batRuns,
+              outs,
+              runnersOn,
+            });
+          }
+          return cachedLeverage;
+        };
+
+        // 1. Late-Game CPU Pinch-Runner Check (8th+ inning, 0-1 outs, tied or down 1, max 1/game)
+        const pinchRanUsed = battingIsAway ? awayPinchRan : homePinchRan;
+        const subsUsedBeforePr = battingIsAway
+          ? awayPinchHitCount
+          : homePinchHitCount;
+        if (
+          inning >= 8 &&
+          outs <= 1 &&
+          (batRuns === fldRuns || fldRuns - batRuns === 1) &&
+          subsUsedBeforePr < 3 &&
+          !pinchRanUsed &&
+          (bases[0] || bases[1])
+        ) {
+          const availBenchPr = getAvailableBenchForSim(battingIsAway);
+          if (availBenchPr.length > 0) {
+            const batDefMap = battingIsAway
+              ? awayDefAssignments
+              : homeDefAssignments;
+            const prPick = evaluateCpuPinchRunDecision({
+              inning,
+              battingRuns: batRuns,
+              fieldingRuns: fldRuns,
+              outs,
+              runnerOnFirst: bases[0]
+                ? toLateBatterProfile(bases[0].batter.player, batDefMap)
+                : null,
+              runnerOnSecond: bases[1]
+                ? toLateBatterProfile(bases[1].batter.player, batDefMap)
+                : null,
+              availableBench: availBenchPr.map((b) => toLateBatterProfile(b)),
+              alreadySubbedCount: subsUsedBeforePr,
+              alreadyPinchRan: pinchRanUsed,
+              managerIq: getBatManagerIq(),
+              leverage: getPaLeverage(),
+            });
+            if (prPick) {
+              const runnerObj = bases[prPick.baseIndex];
+              const inPlayer = availBenchPr.find(
+                (b) => b.id === prPick.runner.playerId,
+              );
+              if (runnerObj && inPlayer) {
+                const runnerSlotIdx = batLines.findIndex(
+                  (l) => l.player.id === runnerObj.batter.player.id,
+                );
+                if (runnerSlotIdx >= 0) {
+                  applySimBatterSub(battingIsAway, runnerSlotIdx, inPlayer);
+                  // Re-point occupied base runner at pinch-runner's line while preserving
+                  // responsiblePitcher, reachedOnError, and isGhostRunner completely unchanged
+                  runnerObj.batter = batLines[runnerSlotIdx];
+                  if (battingIsAway) {
+                    awayPinchHitCount += 1;
+                    awayPinchRan = true;
+                  } else {
+                    homePinchHitCount += 1;
+                    homePinchRan = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Late-Game CPU Pinch-Hitter Check (7th+ inning, close game <= 2 runs)
+        const subsUsedForPh = battingIsAway
+          ? awayPinchHitCount
+          : homePinchHitCount;
+        if (
+          Math.abs(batRuns - fldRuns) <= 2 &&
+          subsUsedForPh < 3 &&
+          (runnersOn > 0 || batRuns <= fldRuns)
+        ) {
+          const availBench = getAvailableBenchForSim(battingIsAway);
+          if (availBench.length > 0) {
+            const batDefMap = battingIsAway
+              ? awayDefAssignments
+              : homeDefAssignments;
+            const phPick = evaluateCpuPinchHitDecision({
+              inning,
+              battingRuns: batRuns,
+              fieldingRuns: fldRuns,
+              runnersOnBase: runnersOn > 0,
+              currentBatter: toLateBatterProfile(
+                batLines[slotIdx].player,
+                batDefMap,
+              ),
+              availableBench: availBench.map((b) => toLateBatterProfile(b)),
+              alreadySubbedCount: subsUsedForPh,
+              activePitcher: pitcherLine.player,
+              managerIq: getBatManagerIq(),
+              leverage: getPaLeverage(),
+              outs,
+              activePitcherOverall: pitcherLine.player.overall,
+            });
+            if (phPick) {
+              const inPlayer = availBench.find((b) => b.id === phPick.playerId);
+              if (inPlayer) {
+                applySimBatterSub(battingIsAway, slotIdx, inPlayer);
+                if (battingIsAway) awayPinchHitCount += 1;
+                else homePinchHitCount += 1;
+              }
+            }
           }
         }
       }
@@ -4737,9 +4875,6 @@ export function createNewSeason(
     prospectsReleaseDateStr,
   );
   const hostTeam = teams[userTeamId] ?? Object.values(teams)[0];
-  if (hostTeam?.staff) {
-    ensureStartingStaffExpirations(hostTeam.staff);
-  }
 
   return hydrateSeasonBullpenFatigue(
     hydrateSeasonAiManager(
@@ -5053,9 +5188,6 @@ export function enterOffseasonPhase(state: SeasonState): void {
     return;
   }
 
-  // Auto-fill any still-vacant or unresolved expired user staff roles cleanly
-  const autoNotes = autoResolveUnresolvedUserStaff(state);
-
   // Safety net: ensure completed season is archived ONCE before folding stats
   if (state.seasonArchivedYear !== completedYear) {
     finishAiPostseasonBracket(state);
@@ -5113,6 +5245,11 @@ export function enterOffseasonPhase(state: SeasonState): void {
   state.freeAgents?.forEach((p) => usedNames.add(p.name));
   state.hallOfFame?.forEach((h) => usedNames.add(h.name));
 
+  // Snapshot completed regular-season division series before advancing year / replacing games
+  try {
+    snapshotSeasonSeries(state);
+  } catch {}
+
   // Fold completed season PLB stats into careerStats, retire aging veterans,
   // evaluate Hall of Fame inductions, and replenish retired slots ONCE
   const offseasonReport = foldSeasonStatsAndProcessRetirements(
@@ -5134,6 +5271,7 @@ export function enterOffseasonPhase(state: SeasonState): void {
   state.offseasonStaffEvaluated = false;
   state.seasonArchivedYear = null;
   state.introBriefingSeen = true;
+  ensureTrainingPoints(state).refreshesThisSeason = 0;
   resetGMSeasonTrackersForNewSeason(state);
 
   const ageAndDecrementPlayer = (p: Player, isPro: boolean) => {
@@ -5156,6 +5294,7 @@ export function enterOffseasonPhase(state: SeasonState): void {
     p.minorStats = createEmptyMinorStats();
     p.potgAwards = 0;
     p.careerPotgAwards = p.careerPotgAwards ?? 0;
+    resetPlayerSeasonStreaks(p);
 
     // Decrement remaining contract years by 1 ONCE.
     // Players reaching 0 years remain on their club's roster during the 8-Week Off-Season
@@ -5239,12 +5378,9 @@ export function enterOffseasonPhase(state: SeasonState): void {
     team.roster.forEach((p) => ageAndDecrementPlayer(p, true));
     team.minorRoster?.forEach((p) => ageAndDecrementPlayer(p, false));
 
-    // Age staff by 1 year and ensure clean non-expired state for the upcoming campaign
+    // Preserve coaching staff (aging & AI retirement/drift handled by processEndOfSeasonStaffChanges)
     if (team.staff) {
       getTeamStaffList(team.staff).forEach((s) => {
-        s.age = Math.min(72, s.age + 1);
-        s.yearsRemaining = Math.max(1, s.yearsRemaining);
-        s.contractExpired = false;
         s.vacant = false;
         applyOffseasonStaffFanSentimentAdjustment(s, team, state);
         usedNames.add(s.name);
@@ -5292,6 +5428,9 @@ export function enterOffseasonPhase(state: SeasonState): void {
   resetStaffInsightsForNewSeason(state);
   resetWeeklyDevReportsForNewSeason(state);
   resetLeagueAwardsForNewSeason(state);
+  try {
+    ensureSeasonTasks(state);
+  } catch {}
   const voterTurnover = advanceMVPVoterPanelForNextSeason(state, nextYear);
   if (state.lastOffseasonReport) {
     state.lastOffseasonReport.voterTurnoverNotes = voterTurnover;
@@ -5341,7 +5480,7 @@ export function enterOffseasonPhase(state: SeasonState): void {
     applyPulseDelta(state, {
       category: 'CONTRACT',
       dateStr: `${nextYear}-01-15`,
-      summary: `${nextYear} Off-Season (Week 1/8) opened! ${expiringCounts.totalCount} expiring ${expiringCounts.totalCount === 1 ? 'player' : 'players'} awaiting extension before Week 8 cutoff.${autoNotes.length > 0 ? ` ${autoNotes.join(' ')}` : ''}`,
+      summary: `${nextYear} Off-Season (Week 1/8) opened! ${expiringCounts.totalCount} expiring ${expiringCounts.totalCount === 1 ? 'player' : 'players'} awaiting extension before Week 8 cutoff.`,
     });
   }
 
@@ -5892,6 +6031,11 @@ function initPostseason(state: SeasonState): {
   userQualified: boolean;
   wonDivision: boolean;
 } {
+  // Snapshot regular-season same-division head-to-head series upon regular-season completion
+  try {
+    snapshotSeasonSeries(state);
+  } catch {}
+
   // Lock in official 10-voter Regular Season Hitter MVP & Pitcher MVP ballots immediately after Game 162
   const mvpBallots = finalizeSeasonMVPBallots(state, false);
   const lastRegDate =
@@ -5924,6 +6068,17 @@ function initPostseason(state: SeasonState): {
   if (userDivLeader && !state.divisionTitlesAwarded) {
     state.ledgerScore += 500;
     state.divisionTitlesAwarded = true;
+  }
+
+  if (userQualified) {
+    try {
+      recordSeasonMilestone(state, 'PLAYOFFS');
+    } catch {}
+  }
+  if (userDivLeader) {
+    try {
+      recordSeasonMilestone(state, 'DIVISION');
+    } catch {}
   }
 
   const wcSeries: PlayoffSeries[] = [
@@ -6026,7 +6181,7 @@ function initPostseason(state: SeasonState): {
     state.phase = 'COMPLETED';
     archiveCompletedSeason(state, 'Missed Playoffs');
     processEndOfSeasonGMCareer(state);
-    const expired = processEndOfSeasonStaffContracts(state);
+    processEndOfSeasonStaffChanges(state);
     const champTeam = state.postseason?.championTeamId
       ? state.teams[state.postseason.championTeamId]
       : null;
@@ -6039,7 +6194,7 @@ function initPostseason(state: SeasonState): {
         analystTake: `${champTeam.city} ${champTeam.mascot} emerged atop the 12-team October bracket to hoist the ${state.year} PLB Championship Trophy.`,
       });
     }
-    state.lastSimSummary = `Regular season complete. ${userTeam.city} ${userTeam.mascot} (${userTeam.wins}-${userTeam.losses}) missed the postseason.${champTeam ? ` ${champTeam.city} ${champTeam.mascot} won the ${state.year} PLB Championship Series.` : ''}${expired.length > 0 ? ` ${expired.length} staff ${expired.length === 1 ? 'contract has' : 'contracts have'} expired!` : ''}`;
+    state.lastSimSummary = `Regular season complete. ${userTeam.city} ${userTeam.mascot} (${userTeam.wins}-${userTeam.losses}) missed the postseason.${champTeam ? ` ${champTeam.city} ${champTeam.mascot} won the ${state.year} PLB Championship Series.` : ''}`;
     return {
       enteredPostseason: false,
       userQualified: false,
@@ -6556,12 +6711,22 @@ export function finishAiPostseasonBracket(state: SeasonState): void {
         else s.lowWins += 1;
         if (s.highWins >= needed) s.winnerId = s.highSeedTeamId;
         else if (s.lowWins >= needed) s.winnerId = s.lowSeedTeamId;
+        if (s.winnerId) {
+          try {
+            recordPlayoffSeriesResult(state, s);
+          } catch {}
+        }
       }
     }
 
     if (ps.round === 'CS') {
       const cs = currentSeries[0];
       ps.championTeamId = cs?.winnerId ?? null;
+      if (ps.championTeamId && ps.championTeamId === state.userTeamId) {
+        try {
+          recordSeasonMilestone(state, 'CHAMPIONSHIP');
+        } catch {}
+      }
       assignPostseasonMvpFromState(state, ps.championTeamId, csBoxes);
       ps.active = false;
       break;
@@ -6642,9 +6807,9 @@ function advancePostseasonRoundIfReady(state: SeasonState): {
       state.phase = 'COMPLETED';
       archiveCompletedSeason(state, finishLabel);
       processEndOfSeasonGMCareer(state);
-      const expired = processEndOfSeasonStaffContracts(state);
+      processEndOfSeasonStaffChanges(state);
       const winner = state.teams[userSeries.winnerId!];
-      state.lastSimSummary = `Season ended in the ${userSeries.label} against ${winner.city} ${winner.mascot}.${expired.length > 0 ? ` ${expired.length} staff ${expired.length === 1 ? 'contract has' : 'contracts have'} expired!` : ''}`;
+      state.lastSimSummary = `Season ended in the ${userSeries.label} against ${winner.city} ${winner.mascot}.`;
       return {
         roundAdvanced: false,
         userEliminated: true,
@@ -6698,7 +6863,7 @@ function advancePostseasonRoundIfReady(state: SeasonState): {
     userWonTitle ? 'World Series Champion' : 'World Series Runner-Up',
   );
   processEndOfSeasonGMCareer(state);
-  const expired = processEndOfSeasonStaffContracts(state);
+  processEndOfSeasonStaffChanges(state);
   const champClub = ps.championTeamId ? state.teams[ps.championTeamId] : null;
   if (champClub) {
     publishLeagueAlertToWire(state, {
@@ -6712,9 +6877,12 @@ function advancePostseasonRoundIfReady(state: SeasonState): {
     });
   }
   if (userWonTitle) {
+    try {
+      recordSeasonMilestone(state, 'CHAMPIONSHIP');
+    } catch {}
     state.ledgerScore += getConfig('championshipBonus');
     const champ = state.teams[state.userTeamId];
-    state.lastSimSummary = `PLB CHAMPIONS! ${champ.city} ${champ.mascot} win the ${state.year} Championship Series!${expired.length > 0 ? ` (${expired.length} staff ${expired.length === 1 ? 'contract' : 'contracts'} expired)` : ''}`;
+    state.lastSimSummary = `PLB CHAMPIONS! ${champ.city} ${champ.mascot} win the ${state.year} Championship Series!`;
   }
   return {
     roundAdvanced: false,
@@ -6866,6 +7034,13 @@ export function simulateActiveDay(
 
       if (!game.isPostseason && !game.isAllStar && state.phase === 'REGULAR') {
         completedDayGames.push({game, boxScore: box});
+        try {
+          recordGameStreaks(home, away, box, {
+            isRegularSeason: true,
+            dayIndex: game.dayIndex,
+            seasonYear: state.year,
+          });
+        } catch {}
       }
 
       // Elevated per-outing overuse injury check for relievers who pitched while Tired/Gassed
@@ -6913,6 +7088,31 @@ export function simulateActiveDay(
         processRegularSeasonGameFinancials(state, game, maxPitches);
       }
 
+      if (isUserGame && !game.isAllStar) {
+        try {
+          const userIsHome = game.homeTeamId === state.userTeamId;
+          const userBatLines = userIsHome ? box.homeBatting : box.awayBatting;
+          const userPitchLines = userIsHome ? box.homePitching : box.awayPitching;
+          const homeRuns = (userBatLines ?? []).reduce(
+            (sum, l) => sum + (l.hr ?? 0),
+            0,
+          );
+          const strikeouts = (userPitchLines ?? []).reduce(
+            (sum, l) => sum + (l.so ?? 0),
+            0,
+          );
+          const userWonForTasks = userIsHome
+            ? game.homeScore > game.awayScore
+            : game.awayScore > game.homeScore;
+          recordGameForTasks(state, {
+            won: userWonForTasks,
+            homeRuns,
+            strikeouts,
+            isRegularSeason: !game.isPostseason,
+          });
+        } catch {}
+      }
+
       if (isUserGame) {
         result.userGame = game;
         const userIsHome = game.homeTeamId === state.userTeamId;
@@ -6952,6 +7152,16 @@ export function simulateActiveDay(
             series.winnerId = series.highSeedTeamId;
           else if (series.lowWins >= needed)
             series.winnerId = series.lowSeedTeamId;
+          if (series.winnerId) {
+            try {
+              recordPlayoffSeriesResult(state, series);
+            } catch {}
+            if (series.round === 'CS' && series.winnerId === state.userTeamId) {
+              try {
+                recordSeasonMilestone(state, 'CHAMPIONSHIP');
+              } catch {}
+            }
+          }
         }
       }
     }
@@ -7108,6 +7318,7 @@ export function simulateActiveDay(
       const wireRes = processDailyLeagueWireEvents(state, {
         userPlayedGameToday: Boolean(result.userGame),
         canTriggerUrgentModal: canTriggerWireUrgent,
+        dayIndex: result.simulatedDayIndex,
       });
       if (wireRes.urgentOfferId) {
         result.triggeredIncomingOfferId = wireRes.urgentOfferId;
@@ -7119,11 +7330,21 @@ export function simulateActiveDay(
       !result.draftAutoCompleted &&
       state.currentDayIndex + 1 >= state.calendarDays.length
     ) {
+      processDailyLeagueWireEvents(state, {
+        userPlayedGameToday: false,
+        canTriggerUrgentModal: false,
+        dayIndex: result.simulatedDayIndex,
+      });
       const psInit = initPostseason(state);
       result.enteredPostseason = psInit.enteredPostseason;
       result.userEliminated = !psInit.userQualified;
     }
   } else if (state.phase === 'POSTSEASON') {
+    processDailyLeagueWireEvents(state, {
+      userPlayedGameToday: Boolean(result.userGame),
+      canTriggerUrgentModal: false,
+      dayIndex: result.simulatedDayIndex,
+    });
     const psAdv = advancePostseasonRoundIfReady(state);
     result.roundAdvanced = psAdv.roundAdvanced;
     result.userEliminated = psAdv.userEliminated;

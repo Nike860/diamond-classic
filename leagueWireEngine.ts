@@ -24,10 +24,24 @@ import type {
   PlayerPersonalityTrait,
   PowerRankingsEdition,
   PowerRankingTeamEntry,
+  RivalryPlayoffMeeting,
   ScheduledGame,
   SeasonState,
   Team,
 } from './baseballTypes';
+import {
+  ENABLE_CAREER_MILESTONE_STORIES,
+  evaluateDailyMilestoneWatchCandidates,
+  MILESTONE_WATCH_BADGE_LABEL,
+} from './careerMilestoneEngine';
+import {
+  createEmptyRivalryLedger,
+  ENABLE_RIVALRY_STORYLINES,
+  evaluateRivalryStorylines,
+  pairKey,
+  RIVALRY_STORYLINE_BADGE_LABELS,
+  type RivalryStorylineCategory,
+} from './rivalryEngine';
 import {
   TRADE_DEADLINE_DAY,
   TRADE_DEADLINE_DAY_INDEX,
@@ -79,7 +93,7 @@ import {
 import {computeHitterStats} from './utils/hitterStats';
 import {computePitcherStats} from './utils/pitcherStats';
 
-const MAX_WIRE_ITEMS = 90;
+const MAX_WIRE_ITEMS = 130;
 const MAX_INCOMING_OFFERS = 18;
 const MAX_INTERVIEWS = 24;
 const MAX_POWER_RANKINGS_HISTORY = 28;
@@ -142,11 +156,40 @@ export function isQualifyingSuperstarRivalInjuryItem(
   );
 }
 
-export function isHighSignalNewsWireItem(item: LeagueWireItem): boolean {
+export const RIVALRY_MOMENT_CATEGORIES = new Set<GameMomentCategory>([
+  'DIVISION_SHOWDOWN',
+  'REVENGE_GAME',
+  'SERIES_SWEEP',
+  'PLAYOFF_REMATCH',
+]);
+
+export function isHighSignalNewsWireItem(
+  item: LeagueWireItem,
+  userTeamId?: string,
+): boolean {
+  if (item.kind === 'GAME_MOMENT') {
+    const cat = item.momentMeta?.category;
+    if (cat && RIVALRY_MOMENT_CATEGORIES.has(cat)) {
+      const involvesUser = userTeamId
+        ? item.momentMeta?.teamId === userTeamId ||
+          item.momentMeta?.secondaryTeamId === userTeamId ||
+          Boolean(item.involvedTeamIds?.includes(userTeamId))
+        : Boolean(item.rivalryInvolvesUser);
+      return involvesUser || (item.rivalryHeat ?? 0) >= 60;
+    }
+    if (cat === 'MILESTONE_WATCH') {
+      const involvesUser = userTeamId
+        ? item.momentMeta?.teamId === userTeamId ||
+          item.momentMeta?.secondaryTeamId === userTeamId ||
+          Boolean(item.involvedTeamIds?.includes(userTeamId))
+        : false;
+      return involvesUser || item.id.startsWith('wire_mw_hi_');
+    }
+    return true;
+  }
   if (
     item.kind === 'BLOCKBUSTER_TRADE' ||
     item.kind === 'CLUB_ALERT' ||
-    item.kind === 'GAME_MOMENT' ||
     item.kind === 'LEAGUE_AWARDS'
   ) {
     return true;
@@ -188,9 +231,101 @@ export function createInitialLeagueWireState(): LeagueWireState {
   };
 }
 
+function hydrateRivalryLedgerOnLeagueWire(state: SeasonState): void {
+  if (!ENABLE_RIVALRY_STORYLINES || !state.leagueWire) return;
+  try {
+    const lw = state.leagueWire;
+    if (
+      !lw.rivalry ||
+      typeof lw.rivalry !== 'object' ||
+      Array.isArray(lw.rivalry)
+    ) {
+      lw.rivalry = createEmptyRivalryLedger();
+    } else {
+      if (!Array.isArray(lw.rivalry.starDepartures)) {
+        lw.rivalry.starDepartures = [];
+      }
+      if (!Array.isArray(lw.rivalry.playoffMeetings)) {
+        lw.rivalry.playoffMeetings = [];
+      }
+      if (
+        !lw.rivalry.seasonSeries ||
+        typeof lw.rivalry.seasonSeries !== 'object' ||
+        Array.isArray(lw.rivalry.seasonSeries)
+      ) {
+        lw.rivalry.seasonSeries = {};
+      }
+    }
+
+    if (
+      lw.rivalry.playoffMeetings.length === 0 &&
+      Array.isArray(state.seasonHistory) &&
+      state.seasonHistory.length > 0
+    ) {
+      const seeded: RivalryPlayoffMeeting[] = [];
+      const seenKeys = new Set<string>();
+      const sortedHistory = [...state.seasonHistory].sort(
+        (a, b) => (b?.year ?? 0) - (a?.year ?? 0),
+      );
+      for (const entry of sortedHistory) {
+        const yr = entry?.year;
+        const champId = entry?.champion?.teamId;
+        const runnerUpId = entry?.runnerUp?.teamId;
+        if (
+          typeof yr !== 'number' ||
+          !Number.isFinite(yr) ||
+          !champId ||
+          !runnerUpId ||
+          champId === runnerUpId
+        ) {
+          continue;
+        }
+        const key = pairKey(champId, runnerUpId);
+        const dedupeKey = `${yr}|CS|${key}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+
+        let winnerWins = 4;
+        let loserWins = 2;
+        const scoreStr = entry.champion?.seriesScore;
+        if (typeof scoreStr === 'string') {
+          const match = scoreStr.match(/(\d+)\s*[–-]\s*(\d+)/);
+          if (match) {
+            const a = Number(match[1]);
+            const b = Number(match[2]);
+            if (Number.isFinite(a) && Number.isFinite(b)) {
+              winnerWins = Math.max(a, b);
+              loserWins = Math.min(a, b);
+            }
+          }
+        }
+
+        seeded.push({
+          id: `pm_hist_${yr}_CS_${key}`,
+          seriesId: 'champ_series',
+          seasonYear: yr,
+          round: 'CS',
+          winnerId: champId,
+          loserId: runnerUpId,
+          winnerWins,
+          loserWins,
+          pairKey: key,
+        });
+        if (seeded.length >= 12) break;
+      }
+      if (seeded.length > 0) {
+        lw.rivalry.playoffMeetings = seeded;
+      }
+    }
+  } catch {
+    // Old or malformed saves must always load cleanly
+  }
+}
+
 export function hydrateSeasonLeagueWire(state: SeasonState): SeasonState {
   if (!state.leagueWire || typeof state.leagueWire !== 'object') {
     state.leagueWire = createInitialLeagueWireState();
+    hydrateRivalryLedgerOnLeagueWire(state);
     return state;
   }
   const lw = state.leagueWire;
@@ -331,6 +466,7 @@ export function hydrateSeasonLeagueWire(state: SeasonState): SeasonState {
     if (it.subheadline) it.subheadline = sanitizeWireText(it.subheadline);
     if (it.analystTake) it.analystTake = sanitizeWireText(it.analystTake);
   }
+  hydrateRivalryLedgerOnLeagueWire(state);
   return state;
 }
 
@@ -699,7 +835,7 @@ export function getLeagueWireUnreadCounts(
     (ed) => !isPowerRankingsEditionRead(state, ed.id),
   ).length;
   const unreadNewsCount = lw.items.filter(
-    (it) => !it.read && isHighSignalNewsWireItem(it),
+    (it) => !it.read && isHighSignalNewsWireItem(it, state.userTeamId),
   ).length;
   const unreadOffers = lw.incomingOffers.filter((o) => !o.read).length;
   const unreadInjuryReturns = (lw.injuryReturnNotifications ?? []).filter(
@@ -1208,22 +1344,54 @@ export function publishGameMomentToWire(
     category: GameMomentCategory;
     badgeLabel: string;
     team: Team;
+    secondaryTeamId?: string;
+    dayIndex?: number;
+    seasonYear?: number;
     dateStr: string;
     headline: string;
     subheadline: string;
     analystTake?: string;
     opponentCode?: string;
     gameId?: string;
+    seriesId?: string;
     playerId?: string;
     playerName?: string;
     managerName?: string;
+    rivalryHeat?: number;
+    rivalryPairKey?: string;
+    rivalryInvolvesUser?: boolean;
+    involvedTeamIds?: string[];
+    isHighSignal?: boolean;
   },
 ): LeagueWireItem {
   hydrateSeasonLeagueWire(state);
+  const effectiveDayIndex =
+    typeof params.dayIndex === 'number' && Number.isFinite(params.dayIndex)
+      ? params.dayIndex
+      : state.currentDayIndex;
+  const effectiveSeasonYear =
+    typeof params.seasonYear === 'number' && Number.isFinite(params.seasonYear)
+      ? params.seasonYear
+      : state.year;
+  const isRivalryCategory = RIVALRY_MOMENT_CATEGORIES.has(params.category);
+  const isMilestoneWatch = params.category === 'MILESTONE_WATCH';
+  const resolvedBadgeLabel = isRivalryCategory
+    ? RIVALRY_STORYLINE_BADGE_LABELS[params.category as RivalryStorylineCategory]
+    : isMilestoneWatch
+      ? MILESTONE_WATCH_BADGE_LABEL
+      : params.badgeLabel;
+  const itemSeq = state.leagueWire?.items.length ?? 0;
+  // Note: NEVER alter `state.leagueWire.lastGameMomentCategory` here so rivalry
+  // or milestone-watch items cannot affect standout game moment anti-repeat tracking.
   const item: LeagueWireItem = {
-    id: `wire_mom_${params.category.toLowerCase()}_${params.team.id}_${state.currentDayIndex}_${Math.floor(Math.random() * 100000)}`,
+    id: isRivalryCategory
+      ? `wire_riv_${params.category.toLowerCase()}_${params.rivalryPairKey ?? params.team.id}_${effectiveSeasonYear}_${effectiveDayIndex}_${itemSeq}`
+      : isMilestoneWatch
+        ? `wire_mw_${params.isHighSignal ? 'hi' : 'std'}_${params.playerId ?? params.team.id}_${effectiveSeasonYear}_${effectiveDayIndex}_${itemSeq}`
+        : `wire_mom_${params.category.toLowerCase()}_${params.team.id}_${effectiveDayIndex}_${Math.floor(Math.random() * 100000)}`,
     kind: 'GAME_MOMENT',
-    dayIndex: state.currentDayIndex,
+    dayIndex: effectiveDayIndex,
+    seasonYear: effectiveSeasonYear,
     dateStr: params.dateStr,
     headline: sanitizeWireText(params.headline),
     subheadline: sanitizeWireText(params.subheadline),
@@ -1231,15 +1399,30 @@ export function publishGameMomentToWire(
       ? sanitizeWireText(params.analystTake)
       : undefined,
     read: false,
+    ...(typeof params.rivalryHeat === 'number'
+      ? {rivalryHeat: params.rivalryHeat}
+      : {}),
+    ...(params.rivalryPairKey ? {rivalryPairKey: params.rivalryPairKey} : {}),
+    ...(typeof params.rivalryInvolvesUser === 'boolean'
+      ? {rivalryInvolvesUser: params.rivalryInvolvesUser}
+      : {}),
+    ...(Array.isArray(params.involvedTeamIds) &&
+    params.involvedTeamIds.length > 0
+      ? {involvedTeamIds: [...params.involvedTeamIds]}
+      : {}),
     momentMeta: {
       category: params.category,
-      badgeLabel: params.badgeLabel,
+      badgeLabel: resolvedBadgeLabel,
       teamId: params.team.id,
+      ...(params.secondaryTeamId
+        ? {secondaryTeamId: params.secondaryTeamId}
+        : {}),
       teamCode: params.team.code,
       teamName: `${params.team.city} ${params.team.mascot}`,
       teamColor: params.team.primaryColor,
       opponentCode: params.opponentCode,
       gameId: params.gameId,
+      ...(params.seriesId ? {seriesId: params.seriesId} : {}),
       playerId: params.playerId,
       playerName: params.playerName,
       managerName: params.managerName,
@@ -5909,11 +6092,110 @@ export interface DailyLeagueWireResult {
   publishedBlockbuster: boolean;
 }
 
+function publishDailyRivalryStorylines(
+  state: SeasonState,
+  dayIndexOverride?: number,
+): void {
+  if (!ENABLE_RIVALRY_STORYLINES) return;
+  try {
+    let evalDayIndex: number;
+    if (
+      typeof dayIndexOverride === 'number' &&
+      Number.isFinite(dayIndexOverride)
+    ) {
+      evalDayIndex = dayIndexOverride;
+    } else {
+      const cur = state.currentDayIndex;
+      const curHasPlayed = Boolean(
+        state.calendarDays?.[cur]?.gameIds?.some(
+          (gid) => state.games?.[gid]?.played,
+        ),
+      );
+      if (curHasPlayed || cur <= 0) {
+        evalDayIndex = cur;
+      } else {
+        const prevHasPlayed = Boolean(
+          state.calendarDays?.[cur - 1]?.gameIds?.some(
+            (gid) => state.games?.[gid]?.played,
+          ),
+        );
+        evalDayIndex = prevHasPlayed ? cur - 1 : cur;
+      }
+    }
+
+    const candidates = evaluateRivalryStorylines(state, evalDayIndex);
+    for (const cand of candidates) {
+      const primaryTeam = state.teams[cand.primaryTeamId];
+      if (!primaryTeam) continue;
+      publishGameMomentToWire(state, {
+        category: cand.category,
+        badgeLabel: cand.badgeLabel,
+        team: primaryTeam,
+        secondaryTeamId: cand.secondaryTeamId,
+        opponentCode: cand.opponentCode,
+        gameId: cand.gameId,
+        seriesId: cand.seriesId,
+        playerId: cand.playerId,
+        playerName: cand.playerName,
+        dayIndex: cand.dayIndex,
+        seasonYear: cand.seasonYear,
+        dateStr: cand.dateStr,
+        headline: sanitizeWireText(cand.headline),
+        subheadline: sanitizeWireText(cand.subheadline),
+        analystTake: sanitizeWireText(cand.analystTake),
+        rivalryHeat: cand.heat,
+        rivalryPairKey: cand.pairKey,
+        rivalryInvolvesUser: cand.involvesUser,
+        involvedTeamIds: [cand.teamAId, cand.teamBId],
+      });
+    }
+  } catch {
+    // Narrative rivalry headlines must never disrupt simulation flow
+  }
+}
+
+export function publishMilestoneWatchToWire(
+  state: SeasonState,
+  dayIndex: number,
+): number {
+  if (!ENABLE_CAREER_MILESTONE_STORIES) return 0;
+  if (!state || state.phase !== 'REGULAR') return 0;
+  hydrateSeasonLeagueWire(state);
+  const lw = state.leagueWire!;
+  const candidates = evaluateDailyMilestoneWatchCandidates(state, dayIndex);
+  let published = 0;
+  for (const c of candidates) {
+    const team = state.teams[c.teamId];
+    if (!team) continue;
+    if (!lw.announcedMilestoneKeys!.includes(c.dedupKey)) {
+      lw.announcedMilestoneKeys!.push(c.dedupKey);
+    }
+    publishGameMomentToWire(state, {
+      category: 'MILESTONE_WATCH',
+      badgeLabel: MILESTONE_WATCH_BADGE_LABEL,
+      team,
+      playerId: c.playerId,
+      playerName: c.playerName,
+      dayIndex: c.dayIndex,
+      seasonYear: c.seasonYear,
+      dateStr: c.dateStr,
+      headline: sanitizeWireText(c.headline),
+      subheadline: sanitizeWireText(c.subheadline),
+      analystTake: sanitizeWireText(c.analystTake),
+      involvedTeamIds: [c.teamId],
+      isHighSignal: c.isIntrinsicHighSignal,
+    });
+    published += 1;
+  }
+  return published;
+}
+
 export function processDailyLeagueWireEvents(
   state: SeasonState,
   options: {
     userPlayedGameToday: boolean;
     canTriggerUrgentModal: boolean;
+    dayIndex?: number;
   },
 ): DailyLeagueWireResult {
   const out: DailyLeagueWireResult = {
@@ -5923,6 +6205,12 @@ export function processDailyLeagueWireEvents(
     publishedBlockbuster: false,
   };
 
+  if (state.phase === 'POSTSEASON') {
+    hydrateSeasonLeagueWire(state);
+    publishDailyRivalryStorylines(state, options.dayIndex);
+    return out;
+  }
+
   if (state.phase !== 'REGULAR') return out;
   hydrateSeasonLeagueWire(state);
   const lw = state.leagueWire!;
@@ -5930,6 +6218,20 @@ export function processDailyLeagueWireEvents(
   // 1. Expire stale pending trade offers & announce Day 100 Trade Deadline Passing immediately on Day 101+
   expireStaleIncomingTradeOffers(state);
   handleTradeDeadlinePassedIfNeeded(state);
+
+  // 1b. Publish narrative rivalry storylines after standout-game evaluation (rate-limited, never touches lastGameMomentCategory)
+  publishDailyRivalryStorylines(state, options.dayIndex);
+
+  // 1c. Publish approaching career milestone & streak watch storylines (regular season only, never touches lastGameMomentCategory)
+  try {
+    const watchDayIndex =
+      typeof options.dayIndex === 'number' && Number.isFinite(options.dayIndex)
+        ? options.dayIndex
+        : Math.max(0, state.currentDayIndex - 1);
+    publishMilestoneWatchToWire(state, watchDayIndex);
+  } catch {
+    // Narrative milestone watch headlines must never disrupt simulation flow
+  }
 
   if (!options.userPlayedGameToday) {
     return out;

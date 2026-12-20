@@ -2,6 +2,7 @@ import {
   evaluateCpuBlowoutYouthSub,
   evaluateCpuDefensiveReplacement,
   evaluateCpuPinchHitDecision,
+  evaluateCpuPinchRunDecision,
   getPlayerDefenseSafe,
   isPitcherPlayer,
 } from './aiManagerEngine';
@@ -40,11 +41,14 @@ import type {
   LiveBatterLine,
   LiveBenchPlayer,
   LiveGameState,
+  LiveMilestoneWatch,
+  LiveMilestoneWatchItem,
   LivePitcherLine,
   LiveRunner,
   LiveTeamDefenseSnapshot,
   PlayByPlayEntry,
   Player,
+  PlayMilestoneEvent,
   PlayResultCode,
   ScheduledGame,
   SeasonState,
@@ -85,8 +89,24 @@ import {
   createEmptyPlayerAwards,
   evaluateAndUpdateLeagueRecords,
 } from './historyAndRecordsEngine';
-import {publishLeagueAlertToWire} from './leagueWireEngine';
+import {
+  hydrateSeasonLeagueWire,
+  publishLeagueAlertToWire,
+} from './leagueWireEngine';
+import {
+  type ApproachingMilestoneEntry,
+  CAREER_MILESTONE_DEFINITIONS,
+  ENABLE_CAREER_MILESTONE_STORIES,
+  getApproachingMilestones,
+  getCareerTotal,
+  recordGameStreaks,
+} from './careerMilestoneEngine';
+import {
+  recordGameForTasks,
+  recordSeasonMilestone,
+} from './trainingPointsEngine';
 import {announceMvpPanelUnlockIfReady} from './mvpVoterEngine';
+import {recordPlayoffSeriesResult} from './rivalryEngine';
 import {
   computeStaffModifiersFromGrades,
   isPlayerInjured,
@@ -538,12 +558,126 @@ function cloneRunner(r: LiveRunner | null | undefined): LiveRunner | null {
 }
 
 // ============================================================================
+// LIVE CAREER MILESTONE WATCH & CELEBRATION HELPERS (NARRATIVE-ONLY)
+// ============================================================================
+
+const LIVE_GP_STREAK_MARKS: readonly number[] = [100, 250, 500, 750, 1000];
+const MILESTONE_LABEL_BY_KEY = new Map<string, string>(
+  CAREER_MILESTONE_DEFINITIONS.map((d) => [d.key, d.label]),
+);
+
+function buildApproachingMapForLiveGame(
+  season: SeasonState,
+  isRegularSeason: boolean,
+): Map<string, ApproachingMilestoneEntry[]> {
+  const byPlayer = new Map<string, ApproachingMilestoneEntry[]>();
+  if (!ENABLE_CAREER_MILESTONE_STORIES || !isRegularSeason) return byPlayer;
+  const announced = new Set<string>(
+    Array.isArray(season.leagueWire?.announcedMilestoneKeys)
+      ? season.leagueWire!.announcedMilestoneKeys
+      : [],
+  );
+  const approaching = getApproachingMilestones(season);
+  for (const entry of approaching) {
+    if (announced.has(`${entry.playerId}_${entry.key}`)) continue;
+    const list = byPlayer.get(entry.playerId);
+    if (list) list.push(entry);
+    else byPlayer.set(entry.playerId, [entry]);
+  }
+  return byPlayer;
+}
+
+function buildLiveMilestoneWatchForPlayer(
+  player: Player,
+  approachingByPlayerId: Map<string, ApproachingMilestoneEntry[]>,
+  isRegularSeason: boolean,
+): LiveMilestoneWatch | undefined {
+  if (!ENABLE_CAREER_MILESTONE_STORIES || !isRegularSeason || !player) {
+    return undefined;
+  }
+  const rawEntries = approachingByPlayerId.get(player.id) ?? [];
+  const items: LiveMilestoneWatchItem[] = rawEntries.map((entry) => ({
+    key: entry.key,
+    label:
+      MILESTONE_LABEL_BY_KEY.get(entry.key) ??
+      `${entry.mark.toLocaleString('en-US')} Career ${entry.statLabel}`,
+    stat: entry.stat,
+    mark: entry.mark,
+  }));
+
+  const isPitcher = isPitcherPlayer(player);
+  const hitStreak =
+    !isPitcher &&
+    typeof player.hitStreak === 'number' &&
+    Number.isFinite(player.hitStreak)
+      ? Math.floor(player.hitStreak)
+      : 0;
+  const qualifiesHitStreak = hitStreak >= 10;
+
+  const gpStreak =
+    typeof player.gamesPlayedStreak === 'number' &&
+    Number.isFinite(player.gamesPlayedStreak)
+      ? Math.floor(player.gamesPlayedStreak)
+      : 0;
+  const qualifiesGpStreak = LIVE_GP_STREAK_MARKS.some(
+    (m) => m - gpStreak >= 1 && m - gpStreak <= 5,
+  );
+
+  if (items.length === 0 && !qualifiesHitStreak && !qualifiesGpStreak) {
+    return undefined;
+  }
+
+  const baseline: LiveMilestoneWatch['baseline'] = {};
+  for (const item of items) {
+    if (baseline[item.stat] === undefined) {
+      baseline[item.stat] = getCareerTotal(player, item.stat);
+    }
+  }
+  if (qualifiesHitStreak) {
+    baseline.hitStreak = hitStreak;
+  }
+  if (qualifiesGpStreak) {
+    baseline.gamesPlayedStreak = gpStreak;
+  }
+  return {baseline, items};
+}
+
+function buildMilestonePlaySuffix(
+  stat: LiveMilestoneWatchItem['stat'],
+  mark: number,
+): string {
+  const markStr = mark.toLocaleString('en-US');
+  const noun =
+    stat === 'HR'
+      ? 'home run'
+      : stat === 'H'
+        ? 'hit'
+        : stat === 'RBI'
+          ? 'RBI'
+          : stat === 'SO'
+            ? 'strikeout'
+            : stat === 'W'
+              ? 'win'
+              : 'save';
+  return pickBroadcastVariant(
+    [
+      `...and it's career ${noun} number ${markStr}!`,
+      `...marking career ${noun} number ${markStr}!`,
+      `...that's milestone career ${noun} #${markStr}!`,
+      `...a standing ovation for career ${noun} number ${markStr}!`,
+    ],
+    'pbp_milestone_reached',
+  );
+}
+
+// ============================================================================
 // CREATE LIVE GAME SESSION
 // ============================================================================
 
 function toLiveBatter(
   p: Player,
   teamCode?: string,
+  milestoneWatch?: LiveMilestoneWatch,
 ): LiveBatterLine {
   return {
     playerId: p.id,
@@ -588,6 +722,7 @@ function toLiveBatter(
     fanSentiment: getSafeFanSentiment(p),
     injuredDays: p.injury?.daysRemaining ?? 0,
     injuryType: p.injury?.type,
+    ...(milestoneWatch ? {milestoneWatch} : {}),
   };
 }
 
@@ -595,6 +730,8 @@ function toBenchList(
   team: Team,
   starterIds: Set<string>,
   playerTeamCodeMap?: Record<string, string>,
+  approachingByPlayerId?: Map<string, ApproachingMilestoneEntry[]>,
+  isRegularSeason = false,
 ): LiveBenchPlayer[] {
   return team.roster
     .filter(
@@ -603,33 +740,43 @@ function toBenchList(
         !isPlayerInjured(p) &&
         !starterIds.has(p.id),
     )
-    .map((p) => ({
-      playerId: p.id,
-      name: p.name,
-      shortName: shortName(p.name),
-      age: p.age,
-      ethnicity: p.ethnicity,
-      jerseyNumber: p.jerseyNumber,
-      portraitSeed: p.portraitSeed,
-      position: p.position,
-      teamCode: playerTeamCodeMap?.[p.id],
-      bats: p.bats,
-      contact: p.contact,
-      power: p.power,
-      speed: p.speed,
-      defense: getPlayerDefenseSafe(p),
-      stamina: typeof p.stamina === 'number' ? p.stamina : 100,
-      overall: p.overall,
-      potential: p.potential,
-      seasonAvg: formatAvg(p.batting.h, p.batting.ab),
-      seasonOps: formatOps(p.batting),
-      seasonHr: p.batting.hr,
-      seasonH: p.batting.h,
-      seasonAb: p.batting.ab,
-      seasonAvgNum: p.batting.ab > 0 ? p.batting.h / p.batting.ab : 0.25,
-      fanSentiment: getSafeFanSentiment(p),
-      used: false,
-    }));
+    .map((p) => {
+      const watch = approachingByPlayerId
+        ? buildLiveMilestoneWatchForPlayer(
+            p,
+            approachingByPlayerId,
+            isRegularSeason,
+          )
+        : undefined;
+      return {
+        playerId: p.id,
+        name: p.name,
+        shortName: shortName(p.name),
+        age: p.age,
+        ethnicity: p.ethnicity,
+        jerseyNumber: p.jerseyNumber,
+        portraitSeed: p.portraitSeed,
+        position: p.position,
+        teamCode: playerTeamCodeMap?.[p.id],
+        bats: p.bats,
+        contact: p.contact,
+        power: p.power,
+        speed: p.speed,
+        defense: getPlayerDefenseSafe(p),
+        stamina: typeof p.stamina === 'number' ? p.stamina : 100,
+        overall: p.overall,
+        potential: p.potential,
+        seasonAvg: formatAvg(p.batting.h, p.batting.ab),
+        seasonOps: formatOps(p.batting),
+        seasonHr: p.batting.hr,
+        seasonH: p.batting.h,
+        seasonAb: p.batting.ab,
+        seasonAvgNum: p.batting.ab > 0 ? p.batting.h / p.batting.ab : 0.25,
+        fanSentiment: getSafeFanSentiment(p),
+        used: false,
+        ...(watch ? {milestoneWatch: watch} : {}),
+      };
+    });
 }
 
 function benchToLiveBatter(b: LiveBenchPlayer): LiveBatterLine {
@@ -674,6 +821,7 @@ function benchToLiveBatter(b: LiveBenchPlayer): LiveBatterLine {
     stamina: b.stamina,
     overall: b.overall,
     fanSentiment: b.fanSentiment,
+    ...(b.milestoneWatch ? {milestoneWatch: b.milestoneWatch} : {}),
   };
 }
 
@@ -682,6 +830,7 @@ function toLivePitcher(
   isStarter: boolean,
   isAllStar: boolean,
   teamCode?: string,
+  milestoneWatch?: LiveMilestoneWatch,
 ): LivePitcherLine {
   const startingBpStam = isAllStar ? 100 : getPitcherStamina(p);
   const fullBudget = computePitchBudget(
@@ -714,6 +863,7 @@ function toLivePitcher(
     movement: getPitcherMovement(p),
     stamina: p.stamina,
     defense: getPlayerDefenseSafe(p),
+    overall: p.overall,
     isStarter,
     outs: 0,
     h: 0,
@@ -748,6 +898,7 @@ function toLivePitcher(
     inningBaserunnersAllowed: 0,
     injuredDays: p.injury?.daysRemaining ?? 0,
     injuryType: p.injury?.type,
+    ...(milestoneWatch ? {milestoneWatch} : {}),
   };
 }
 
@@ -756,6 +907,8 @@ function toBullpenList(
   starterId: string,
   playerTeamCodeMap?: Record<string, string>,
   isAllStar = false,
+  approachingByPlayerId?: Map<string, ApproachingMilestoneEntry[]>,
+  isRegularSeason = false,
 ): BullpenOption[] {
   // Partition excludes SP1–SP5 rotation starters, pins active CL at top, sorts active RPs
   // strictly descending by live freshness (stamina -> consecDays -> OVR -> id), and pushes IL to bottom.
@@ -764,6 +917,13 @@ function toBullpenList(
   return list.map((p) => {
     const bpStam = isAllStar ? 100 : getRelieverStamina(p);
     const injured = !isAllStar && isPlayerInjured(p);
+    const watch = approachingByPlayerId
+      ? buildLiveMilestoneWatchForPlayer(
+          p,
+          approachingByPlayerId,
+          isRegularSeason,
+        )
+      : undefined;
     return {
       playerId: p.id,
       name: p.name,
@@ -791,6 +951,7 @@ function toBullpenList(
       used: false,
       injuredDays: injured ? (p.injury?.daysRemaining ?? 1) : 0,
       injuryType: injured ? p.injury?.type : undefined,
+      ...(watch ? {milestoneWatch: watch} : {}),
     };
   });
 }
@@ -863,13 +1024,35 @@ export function createLiveGame(
     !isAllStar && userControlsSide === 'HOME'
       ? getUserActiveLineupSlots(homeTeam)
       : getTeamLineup(homeTeam, awayStarter);
+  const isRegularSeasonLive = !isAllStar && !isPostseason;
+  const approachingByPlayerId = buildApproachingMapForLiveGame(
+    season,
+    isRegularSeasonLive,
+  );
+
   const awayStarterIds = new Set(awayLineupPlayers.map((p) => p.id));
   const homeStarterIds = new Set(homeLineupPlayers.map((p) => p.id));
   const awayBatLines = awayLineupPlayers.map((p) =>
-    toLiveBatter(p, playerTeamCodeMap?.[p.id]),
+    toLiveBatter(
+      p,
+      playerTeamCodeMap?.[p.id],
+      buildLiveMilestoneWatchForPlayer(
+        p,
+        approachingByPlayerId,
+        isRegularSeasonLive,
+      ),
+    ),
   );
   const homeBatLines = homeLineupPlayers.map((p) =>
-    toLiveBatter(p, playerTeamCodeMap?.[p.id]),
+    toLiveBatter(
+      p,
+      playerTeamCodeMap?.[p.id],
+      buildLiveMilestoneWatchForPlayer(
+        p,
+        approachingByPlayerId,
+        isRegularSeasonLive,
+      ),
+    ),
   );
 
   const homeMedicalLvl = !isAllStar
@@ -878,13 +1061,28 @@ export function createLiveGame(
   const homePitchBudgetScale = 1 + (homeMedicalLvl - 1) * 0.05;
 
   const awayPitchLines = [
-    toLivePitcher(awayStarter, true, isAllStar, playerTeamCodeMap?.[awayStarter.id]),
+    toLivePitcher(
+      awayStarter,
+      true,
+      isAllStar,
+      playerTeamCodeMap?.[awayStarter.id],
+      buildLiveMilestoneWatchForPlayer(
+        awayStarter,
+        approachingByPlayerId,
+        isRegularSeasonLive,
+      ),
+    ),
   ];
   const homeStarterLine = toLivePitcher(
     homeStarter,
     true,
     isAllStar,
     playerTeamCodeMap?.[homeStarter.id],
+    buildLiveMilestoneWatchForPlayer(
+      homeStarter,
+      approachingByPlayerId,
+      isRegularSeasonLive,
+    ),
   );
   homeStarterLine.pitchBudget = Math.round(
     homeStarterLine.pitchBudget * homePitchBudgetScale,
@@ -969,21 +1167,39 @@ export function createLiveGame(
       awayStarter.id,
       playerTeamCodeMap,
       isAllStar,
+      approachingByPlayerId,
+      isRegularSeasonLive,
     ),
     homeBullpen: toBullpenList(
       homeTeam,
       homeStarter.id,
       playerTeamCodeMap,
       isAllStar,
+      approachingByPlayerId,
+      isRegularSeasonLive,
     ),
-    awayBench: toBenchList(awayTeam, awayStarterIds, playerTeamCodeMap),
-    homeBench: toBenchList(homeTeam, homeStarterIds, playerTeamCodeMap),
+    awayBench: toBenchList(
+      awayTeam,
+      awayStarterIds,
+      playerTeamCodeMap,
+      approachingByPlayerId,
+      isRegularSeasonLive,
+    ),
+    homeBench: toBenchList(
+      homeTeam,
+      homeStarterIds,
+      playerTeamCodeMap,
+      approachingByPlayerId,
+      isRegularSeasonLive,
+    ),
     awayExitedBatters: [],
     homeExitedBatters: [],
     awayDefSubInning: -1,
     homeDefSubInning: -1,
     awayBlowoutSubbed: false,
     homeBlowoutSubbed: false,
+    awayPinchRan: false,
+    homePinchRan: false,
     awayStaffGrades: isAllStar
       ? {manager: 50, hittingCoach: 50, pitchingCoach: 50}
       : {
@@ -1094,9 +1310,23 @@ export function updateLiveGamePreGameLineup(
     .slice(0, 9);
   if (orderedPlayers.length === 0) return live;
 
+  const isReg = !live.isAllStar && !live.isPostseason;
+  const approachingByPlayerId = buildApproachingMapForLiveGame(season, isReg);
   const starterIdSet = new Set(orderedPlayers.map((p) => p.id));
-  const newBatLines = orderedPlayers.map((p) => toLiveBatter(p));
-  const newBench = toBenchList(team, starterIdSet);
+  const newBatLines = orderedPlayers.map((p) =>
+    toLiveBatter(
+      p,
+      undefined,
+      buildLiveMilestoneWatchForPlayer(p, approachingByPlayerId, isReg),
+    ),
+  );
+  const newBench = toBenchList(
+    team,
+    starterIdSet,
+    undefined,
+    approachingByPlayerId,
+    isReg,
+  );
 
   // Build a non-mutating team view to compute exact overhead field snapshot
   const activeStarterPitcherId =
@@ -1170,8 +1400,16 @@ export function updateLiveGamePreGamePitcher(
   const newPitcher = team.roster.find((p) => p.id === newPitcherId);
   if (!newPitcher || isPlayerInjured(newPitcher)) return live;
 
+  const isReg = !live.isAllStar && !live.isPostseason;
+  const approachingByPlayerId = buildApproachingMapForLiveGame(season, isReg);
   const next = cloneLive(live);
-  const newPitchLine = toLivePitcher(newPitcher, true, false);
+  const newPitchLine = toLivePitcher(
+    newPitcher,
+    true,
+    false,
+    undefined,
+    buildLiveMilestoneWatchForPlayer(newPitcher, approachingByPlayerId, isReg),
+  );
   if (side === 'HOME') {
     const homeMedicalLvl = team.ballparkState?.facilities?.medical ?? 1;
     const homePitchBudgetScale = 1 + (homeMedicalLvl - 1) * 0.05;
@@ -1180,7 +1418,14 @@ export function updateLiveGamePreGamePitcher(
     );
     next.homePitchLines = [newPitchLine];
     next.homePitcherFacedCounts = {};
-    next.homeBullpen = toBullpenList(team, newPitcher.id);
+    next.homeBullpen = toBullpenList(
+      team,
+      newPitcher.id,
+      undefined,
+      false,
+      approachingByPlayerId,
+      isReg,
+    );
     const defMap = extractDefensiveAssignmentsFromLive(next, 'HOME', team);
     next.homeDefense = buildLiveTeamDefenseSnapshot(
       {...team, defensiveAssignments: defMap},
@@ -1189,7 +1434,14 @@ export function updateLiveGamePreGamePitcher(
   } else {
     next.awayPitchLines = [newPitchLine];
     next.awayPitcherFacedCounts = {};
-    next.awayBullpen = toBullpenList(team, newPitcher.id);
+    next.awayBullpen = toBullpenList(
+      team,
+      newPitcher.id,
+      undefined,
+      false,
+      approachingByPlayerId,
+      isReg,
+    );
     const defMap = extractDefensiveAssignmentsFromLive(next, 'AWAY', team);
     next.awayDefense = buildLiveTeamDefenseSnapshot(
       {...team, defensiveAssignments: defMap},
@@ -1330,6 +1582,7 @@ export function makePitchingChange(
     movement: getPitcherMovement(opt),
     stamina: opt.stamina,
     defense: opt.defense,
+    overall: opt.overall,
     isStarter: false,
     outs: 0,
     h: 0,
@@ -1360,6 +1613,7 @@ export function makePitchingChange(
     consecutiveDaysPitched: opt.consecutiveDaysPitched ?? 0,
     inningRunsAllowed: 0,
     inningBaserunnersAllowed: 0,
+    ...(opt.milestoneWatch ? {milestoneWatch: opt.milestoneWatch} : {}),
   };
 
   lines.push(newPitcher);
@@ -1473,6 +1727,7 @@ function finalizeLiveDecisions(next: LiveGameState): void {
 
   const lastWinPitcher = winLines[winLines.length - 1];
   const margin = Math.abs(next.homeRuns - next.awayRuns);
+  let savePitcher: LivePitcherLine | undefined;
   if (
     lastWinPitcher &&
     lastWinPitcher !== winPitcher &&
@@ -1480,14 +1735,69 @@ function finalizeLiveDecisions(next: LiveGameState): void {
     (margin <= 3 || lastWinPitcher.outs >= 9)
   ) {
     lastWinPitcher.decision = 'SV';
+    savePitcher = lastWinPitcher;
+  }
+
+  // Check end-of-game pitching decision milestones (W and SV ONLY — regular season, feature-gated)
+  let endGameMilestoneEvent: PlayMilestoneEvent | undefined;
+  const endGameMilestoneNotes: string[] = [];
+  if (
+    ENABLE_CAREER_MILESTONE_STORIES &&
+    !next.isAllStar &&
+    !next.isPostseason
+  ) {
+    const checkDecisionMilestone = (
+      pitcher: LivePitcherLine | undefined,
+      stat: 'W' | 'SV',
+    ) => {
+      if (!pitcher?.milestoneWatch?.items?.length) return;
+      const base = pitcher.milestoneWatch.baseline[stat];
+      if (typeof base !== 'number' || !Number.isFinite(base)) return;
+      for (const item of pitcher.milestoneWatch.items) {
+        if (item.stat !== stat) continue;
+        const mKey = `${pitcher.playerId}_${item.key}`;
+        if (
+          base < item.mark &&
+          base + 1 >= item.mark &&
+          !(next.celebratedMilestoneKeys ?? []).includes(mKey)
+        ) {
+          (next.celebratedMilestoneKeys ??= []).push(mKey);
+          const suffix = buildMilestonePlaySuffix(stat, item.mark);
+          const roleNoun = stat === 'W' ? 'win' : 'save';
+          endGameMilestoneNotes.push(
+            `${pitcher.name} secures the ${roleNoun} ${suffix}`,
+          );
+          if (!endGameMilestoneEvent) {
+            endGameMilestoneEvent = {
+              key: item.key,
+              playerId: pitcher.playerId,
+              playerName: pitcher.name,
+              stat,
+              mark: item.mark,
+              label: item.label,
+            };
+          }
+        }
+      }
+    };
+    checkDecisionMilestone(winPitcher, 'W');
+    checkDecisionMilestone(savePitcher, 'SV');
+
+    if (endGameMilestoneNotes.length > 0 && next.playLog.length > 0) {
+      const lastEntry = next.playLog[next.playLog.length - 1];
+      lastEntry.description = `${lastEntry.description} ${endGameMilestoneNotes.join(' ')}`;
+      if (endGameMilestoneEvent && !lastEntry.milestoneEvent) {
+        lastEntry.milestoneEvent = endGameMilestoneEvent;
+      }
+    }
   }
 
   const winner = homeWon ? next.homeTeam : next.awayTeam;
   const loser = homeWon ? next.awayTeam : next.homeTeam;
   const wScore = homeWon ? next.homeRuns : next.awayRuns;
   const lScore = homeWon ? next.awayRuns : next.homeRuns;
-  next.lastBannerText = `FINAL: ${winner.code} ${wScore}, ${loser.code} ${lScore}${next.isWalkOff ? ' (Walk-Off!)' : ''}`;
-  next.lastBannerTone = 'emerald';
+  next.lastBannerText = `FINAL: ${winner.code} ${wScore}, ${loser.code} ${lScore}${next.isWalkOff ? ' (Walk-Off!)' : ''}${endGameMilestoneEvent ? ` · ${endGameMilestoneEvent.playerName}: ${endGameMilestoneEvent.label}!` : ''}`;
+  next.lastBannerTone = endGameMilestoneEvent ? 'gold' : 'emerald';
   next.playerOfTheGame = selectPlayerOfTheGameFromLiveGame(next) ?? undefined;
 }
 
@@ -1655,6 +1965,7 @@ function maybeAiPitchingChange(
     movement: getPitcherMovement(pick),
     stamina: pick.stamina,
     defense: pick.defense,
+    overall: pick.overall,
     isStarter: false,
     outs: 0,
     h: 0,
@@ -1685,6 +1996,7 @@ function maybeAiPitchingChange(
     consecutiveDaysPitched: pick.consecutiveDaysPitched ?? 0,
     inningRunsAllowed: 0,
     inningBaserunnersAllowed: 0,
+    ...(pick.milestoneWatch ? {milestoneWatch: pick.milestoneWatch} : {}),
   };
   lines.push(newPitcher);
   if (fieldingSide === 'HOME') next.homePitcherFacedCounts = {};
@@ -2107,99 +2419,269 @@ function maybeAiLateGameBenchSubs(
     }
   }
 
-  // 3. Late-Game Pinch-Hitter (7th+ inning, close game <= 2 runs, CPU batting club)
+  // 3. Late-Game CPU Offense: Pinch-Runner BEFORE Pinch-Hitter (CPU batting club ONLY!)
   if (next.inning >= 7 && isCpuSide(battingSide)) {
     const bench =
       (battingSide === 'HOME' ? next.homeBench : next.awayBench) ?? [];
-    const availBench = bench.filter((b) => !b.used);
-    if (availBench.length > 0) {
-      const bLines =
-        battingSide === 'HOME' ? next.homeBatLines : next.awayBatLines;
-      const bIdx = battingSide === 'HOME' ? next.homeBatIdx : next.awayBatIdx;
-      const slotIdx = bIdx % bLines.length;
-      const curBatter = bLines[slotIdx];
-      const usedCount = bench.filter((b) => b.used).length;
-      const fieldingPitchLines =
-        fieldingSide === 'HOME' ? next.homePitchLines : next.awayPitchLines;
-      const activePitcher = fieldingPitchLines[fieldingPitchLines.length - 1];
+    const batRuns = battingSide === 'HOME' ? next.homeRuns : next.awayRuns;
+    const fldRuns = battingSide === 'HOME' ? next.awayRuns : next.homeRuns;
+    const runnersOn =
+      (next.bases[0] ? 1 : 0) +
+      (next.bases[1] ? 1 : 0) +
+      (next.bases[2] ? 1 : 0);
 
-      const phPick = evaluateCpuPinchHitDecision({
-        inning: next.inning,
-        battingRuns: battingSide === 'HOME' ? next.homeRuns : next.awayRuns,
-        fieldingRuns: battingSide === 'HOME' ? next.awayRuns : next.homeRuns,
-        runnersOnBase: Boolean(next.bases[0] || next.bases[1] || next.bases[2]),
-        currentBatter: {
-          playerId: curBatter.playerId,
-          name: curBatter.name,
-          position: curBatter.position,
-          bats: curBatter.bats,
-          age: curBatter.age,
-          contact: curBatter.contact,
-          power: curBatter.power,
-          speed: curBatter.speed,
-          defense: curBatter.defense ?? 60,
-          stamina: curBatter.stamina ?? 100,
-          overall: curBatter.overall ?? 65,
-          potential: curBatter.overall ?? 65,
-          seasonAb: curBatter.seasonAb ?? 0,
-          seasonAvg: curBatter.seasonAvgNum ?? 0.25,
-        },
-        availableBench: availBench.map((b) => ({
-          playerId: b.playerId,
-          name: b.name,
-          position: b.position,
-          bats: b.bats,
-          age: b.age,
-          contact: b.contact,
-          power: b.power,
-          speed: b.speed,
-          defense: b.defense,
-          stamina: b.stamina,
-          overall: b.overall,
-          potential: b.potential,
-          seasonAb: b.seasonAb,
-          seasonAvg: b.seasonAvgNum,
-        })),
-        alreadySubbedCount: usedCount,
-        activePitcher: activePitcher ? {throws: activePitcher.throws} : null,
-      });
+    let cachedBatManagerIq: number | undefined;
+    let cachedLeverage: number | undefined;
+    const getBatManagerIq = () => {
+      if (cachedBatManagerIq === undefined) {
+        cachedBatManagerIq = computeStaffModifiersFromGrades(
+          battingSide === 'HOME' ? next.homeStaffGrades : next.awayStaffGrades,
+        ).highLeverageBullpenIq;
+      }
+      return cachedBatManagerIq;
+    };
+    const getPaLeverage = () => {
+      if (cachedLeverage === undefined) {
+        cachedLeverage = computeLeverageIndex({
+          inning: next.inning,
+          leadMargin: fldRuns - batRuns,
+          outs: next.outs,
+          runnersOn,
+        });
+      }
+      return cachedLeverage;
+    };
 
-      if (phPick) {
-        const incoming = availBench.find((b) => b.playerId === phPick.playerId);
-        if (incoming) {
-          const outgoing = applyLiveSub(battingSide, slotIdx, incoming);
-          if (outgoing) {
-            const teamCode =
-              battingSide === 'HOME' ? next.homeTeam.code : next.awayTeam.code;
-            const desc = `${incoming.name} steps in to pinch-hit for ${outgoing.name}!`;
-            next.playCounter += 1;
-            next.playLog.push({
-              id: next.playCounter,
-              inning: next.inning,
-              isTop: next.isTop,
-              outsAfter: next.outs,
-              batterName: incoming.shortName,
-              pitcherName: `Pinch-Hitter · ${teamCode}`,
-              resultCode: 'SUB',
-              description: pickBroadcastVariant(
-                [
-                  desc,
-                  `Pinch-hitter announced: ${incoming.name} grabs a bat and comes to the plate for ${outgoing.name}!`,
-                  `Off the bench! ${incoming.name} digs into the box to pinch-hit for ${outgoing.name}.`,
-                  `Manager goes to the bench — ${incoming.name} pinch-hits for ${outgoing.name}!`,
-                  `Big spot off the pine: ${incoming.name} replaces ${outgoing.name} at the plate.`,
-                ],
-                'pbp_pinch_hitter',
-              ),
-              pitchesInPa: 0,
-              pitcherTotalPitches: 0,
-              runsScored: 0,
-              awayScoreAfter: next.awayRuns,
-              homeScoreAfter: next.homeRuns,
-              isScoringPlay: false,
-            });
-            next.lastBannerText = desc;
-            next.lastBannerTone = 'gold';
+    const batDefSnap =
+      battingSide === 'HOME' ? next.homeDefense : next.awayDefense;
+    const findLiveFieldPos = (playerId: string): FieldPosition | undefined => {
+      if (!batDefSnap?.fielders) return undefined;
+      for (const pos of Object.keys(batDefSnap.fielders) as FieldPosition[]) {
+        if (batDefSnap.fielders[pos]?.playerId === playerId) return pos;
+      }
+      return undefined;
+    };
+
+    const toLiveBatterProfile = (bl: LiveBatterLine) => ({
+      playerId: bl.playerId,
+      name: bl.name,
+      position: bl.position,
+      defensivePosition: findLiveFieldPos(bl.playerId),
+      bats: bl.bats,
+      age: bl.age,
+      contact: bl.contact,
+      power: bl.power,
+      speed: bl.speed,
+      defense: bl.defense ?? 60,
+      stamina: bl.stamina ?? 100,
+      overall: bl.overall ?? 65,
+      potential: bl.overall ?? 65,
+      seasonAb: bl.seasonAb ?? 0,
+      seasonAvg: bl.seasonAvgNum ?? 0.25,
+    });
+
+    const toLiveBenchProfile = (b: LiveBenchPlayer) => ({
+      playerId: b.playerId,
+      name: b.name,
+      position: b.position,
+      bats: b.bats,
+      age: b.age,
+      contact: b.contact,
+      power: b.power,
+      speed: b.speed,
+      defense: b.defense,
+      stamina: b.stamina,
+      overall: b.overall,
+      potential: b.potential,
+      seasonAb: b.seasonAb,
+      seasonAvg: b.seasonAvgNum,
+    });
+
+    const bLines =
+      battingSide === 'HOME' ? next.homeBatLines : next.awayBatLines;
+
+    // 3A. Late-Game CPU Pinch-Runner (8th+ inning, 0-1 outs, tied or down 1, max 1/game)
+    const alreadyPinchRan =
+      battingSide === 'HOME'
+        ? Boolean(next.homePinchRan)
+        : Boolean(next.awayPinchRan);
+    const usedCountBeforePr = bench.filter((b) => b.used).length;
+    if (
+      next.inning >= 8 &&
+      next.outs <= 1 &&
+      (batRuns === fldRuns || fldRuns - batRuns === 1) &&
+      usedCountBeforePr < 3 &&
+      !alreadyPinchRan &&
+      (next.bases[0] || next.bases[1])
+    ) {
+      const availBenchPr = bench.filter((b) => !b.used);
+      if (availBenchPr.length > 0) {
+        const r1Line = next.bases[0]
+          ? bLines.find((l) => l.playerId === next.bases[0]!.playerId)
+          : undefined;
+        const r2Line = next.bases[1]
+          ? bLines.find((l) => l.playerId === next.bases[1]!.playerId)
+          : undefined;
+
+        const prPick = evaluateCpuPinchRunDecision({
+          inning: next.inning,
+          battingRuns: batRuns,
+          fieldingRuns: fldRuns,
+          outs: next.outs,
+          runnerOnFirst: r1Line ? toLiveBatterProfile(r1Line) : null,
+          runnerOnSecond: r2Line ? toLiveBatterProfile(r2Line) : null,
+          availableBench: availBenchPr.map(toLiveBenchProfile),
+          alreadySubbedCount: usedCountBeforePr,
+          alreadyPinchRan,
+          managerIq: getBatManagerIq(),
+          leverage: getPaLeverage(),
+        });
+
+        if (prPick) {
+          const runnerObj = next.bases[prPick.baseIndex];
+          const incoming = availBenchPr.find(
+            (b) => b.playerId === prPick.runner.playerId,
+          );
+          if (runnerObj && incoming) {
+            const runnerSlotIdx = bLines.findIndex(
+              (l) => l.playerId === runnerObj.playerId,
+            );
+            if (runnerSlotIdx >= 0) {
+              const outgoing = applyLiveSub(
+                battingSide,
+                runnerSlotIdx,
+                incoming,
+              );
+              if (outgoing) {
+                const newLine = bLines[runnerSlotIdx];
+                // Preserve responsiblePitcherId, reachedOnError, and isGhostRunner unchanged
+                next.bases[prPick.baseIndex] = {
+                  ...runnerObj,
+                  playerId: newLine.playerId,
+                  name: newLine.name,
+                  shortName: newLine.shortName,
+                  speed: newLine.speed,
+                  lineIndex: runnerSlotIdx,
+                };
+                if (battingSide === 'HOME') next.homePinchRan = true;
+                else next.awayPinchRan = true;
+
+                const teamCode =
+                  battingSide === 'HOME'
+                    ? next.homeTeam.code
+                    : next.awayTeam.code;
+                const baseLabel = prPick.baseIndex === 1 ? '2nd' : '1st';
+                const desc = `${incoming.name} enters to pinch-run for ${outgoing.name} at ${baseLabel} base!`;
+                next.playCounter += 1;
+                next.playLog.push({
+                  id: next.playCounter,
+                  inning: next.inning,
+                  isTop: next.isTop,
+                  outsAfter: next.outs,
+                  batterName: incoming.shortName,
+                  pitcherName: `Pinch-Runner · ${teamCode}`,
+                  resultCode: 'SUB',
+                  description: pickBroadcastVariant(
+                    [
+                      desc,
+                      `Speed on the basepaths! ${incoming.name} (SPD ${incoming.speed}) checks in to pinch-run for ${outgoing.name} at ${baseLabel} base.`,
+                      `Manager goes for fresh legs — ${incoming.name} replaces ${outgoing.name} as the pinch-runner on ${baseLabel}!`,
+                      `Pinch-runner alert (${teamCode}): ${outgoing.name} heads to the dugout as ${incoming.name} (SPD ${incoming.speed}) takes over at ${baseLabel} base.`,
+                    ],
+                    'pbp_pinch_runner',
+                  ),
+                  pitchesInPa: 0,
+                  pitcherTotalPitches: 0,
+                  runsScored: 0,
+                  awayScoreAfter: next.awayRuns,
+                  homeScoreAfter: next.homeRuns,
+                  isScoringPlay: false,
+                });
+                next.lastBannerText = desc;
+                next.lastBannerTone = 'gold';
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3B. Late-Game CPU Pinch-Hitter (7th+ inning, close game <= 2 runs)
+    const usedCountForPh = bench.filter((b) => b.used).length;
+    if (
+      Math.abs(batRuns - fldRuns) <= 2 &&
+      usedCountForPh < 3 &&
+      (runnersOn > 0 || batRuns <= fldRuns)
+    ) {
+      const availBench = bench.filter((b) => !b.used);
+      if (availBench.length > 0) {
+        const bIdx = battingSide === 'HOME' ? next.homeBatIdx : next.awayBatIdx;
+        const slotIdx = bIdx % bLines.length;
+        const curBatter = bLines[slotIdx];
+        const fieldingPitchLines =
+          fieldingSide === 'HOME' ? next.homePitchLines : next.awayPitchLines;
+        const activePitcher = fieldingPitchLines[fieldingPitchLines.length - 1];
+        const activePitcherOverall = activePitcher
+          ? (activePitcher.overall ??
+            Math.round((activePitcher.velocity + activePitcher.control) / 2))
+          : undefined;
+
+        const phPick = evaluateCpuPinchHitDecision({
+          inning: next.inning,
+          battingRuns: batRuns,
+          fieldingRuns: fldRuns,
+          runnersOnBase: runnersOn > 0,
+          currentBatter: toLiveBatterProfile(curBatter),
+          availableBench: availBench.map(toLiveBenchProfile),
+          alreadySubbedCount: usedCountForPh,
+          activePitcher: activePitcher ? {throws: activePitcher.throws} : null,
+          managerIq: getBatManagerIq(),
+          leverage: getPaLeverage(),
+          outs: next.outs,
+          activePitcherOverall,
+        });
+
+        if (phPick) {
+          const incoming = availBench.find(
+            (b) => b.playerId === phPick.playerId,
+          );
+          if (incoming) {
+            const outgoing = applyLiveSub(battingSide, slotIdx, incoming);
+            if (outgoing) {
+              const teamCode =
+                battingSide === 'HOME'
+                  ? next.homeTeam.code
+                  : next.awayTeam.code;
+              const desc = `${incoming.name} steps in to pinch-hit for ${outgoing.name}!`;
+              next.playCounter += 1;
+              next.playLog.push({
+                id: next.playCounter,
+                inning: next.inning,
+                isTop: next.isTop,
+                outsAfter: next.outs,
+                batterName: incoming.shortName,
+                pitcherName: `Pinch-Hitter · ${teamCode}`,
+                resultCode: 'SUB',
+                description: pickBroadcastVariant(
+                  [
+                    desc,
+                    `Pinch-hitter announced: ${incoming.name} grabs a bat and comes to the plate for ${outgoing.name}!`,
+                    `Off the bench! ${incoming.name} digs into the box to pinch-hit for ${outgoing.name}.`,
+                    `Manager goes to the bench — ${incoming.name} pinch-hits for ${outgoing.name}!`,
+                    `Big spot off the pine: ${incoming.name} replaces ${outgoing.name} at the plate.`,
+                  ],
+                  'pbp_pinch_hitter',
+                ),
+                pitchesInPa: 0,
+                pitcherTotalPitches: 0,
+                runsScored: 0,
+                awayScoreAfter: next.awayRuns,
+                homeScoreAfter: next.homeRuns,
+                isScoringPlay: false,
+              });
+              next.lastBannerText = desc;
+              next.lastBannerTone = 'gold';
+            }
           }
         }
       }
@@ -2480,6 +2962,9 @@ function stepSinglePlayMut(
   const prePaAwayRuns = next.awayRuns;
   const prePaHomeRuns = next.homeRuns;
   const prePaPitcherSo = pitcherLine.so;
+  const prePaBatterHr = batterLine.hr;
+  const prePaBatterH = batterLine.h;
+  const prePaBatterRbi = batterLine.rbi;
 
   // Advance batting order for this PA
   const currentLineIndex = batIdx % batLines.length;
@@ -4084,6 +4569,101 @@ function stepSinglePlayMut(
     crowdReaction = 'cheer_rally';
   }
 
+  // In-game career milestone detection (HR, H, RBI for batter; SO for pitcher — regular season only)
+  let milestoneEvent: PlayMilestoneEvent | undefined;
+  if (
+    ENABLE_CAREER_MILESTONE_STORIES &&
+    !next.isAllStar &&
+    !next.isPostseason
+  ) {
+    const milestoneSuffixes: string[] = [];
+
+    if (batterLine.milestoneWatch?.items?.length) {
+      const statOrder: ReadonlyArray<'HR' | 'H' | 'RBI'> = ['HR', 'H', 'RBI'];
+      const sortedBatterItems = [...batterLine.milestoneWatch.items]
+        .filter(
+          (it) => it.stat === 'HR' || it.stat === 'H' || it.stat === 'RBI',
+        )
+        .sort(
+          (a, b) =>
+            statOrder.indexOf(a.stat as 'HR' | 'H' | 'RBI') -
+            statOrder.indexOf(b.stat as 'HR' | 'H' | 'RBI'),
+        );
+      for (const item of sortedBatterItems) {
+        const base = batterLine.milestoneWatch.baseline[item.stat];
+        if (typeof base !== 'number' || !Number.isFinite(base)) continue;
+        const prevVal =
+          base +
+          (item.stat === 'HR'
+            ? prePaBatterHr
+            : item.stat === 'H'
+              ? prePaBatterH
+              : prePaBatterRbi);
+        const newVal =
+          base +
+          (item.stat === 'HR'
+            ? batterLine.hr
+            : item.stat === 'H'
+              ? batterLine.h
+              : batterLine.rbi);
+        const mKey = `${batterLine.playerId}_${item.key}`;
+        if (
+          prevVal < item.mark &&
+          newVal >= item.mark &&
+          !(next.celebratedMilestoneKeys ?? []).includes(mKey)
+        ) {
+          (next.celebratedMilestoneKeys ??= []).push(mKey);
+          milestoneSuffixes.push(buildMilestonePlaySuffix(item.stat, item.mark));
+          if (!milestoneEvent) {
+            milestoneEvent = {
+              key: item.key,
+              playerId: batterLine.playerId,
+              playerName: batterLine.name,
+              stat: item.stat,
+              mark: item.mark,
+              label: item.label,
+            };
+          }
+        }
+      }
+    }
+
+    if (pitcherLine.milestoneWatch?.items?.length) {
+      const baseSo = pitcherLine.milestoneWatch.baseline.SO;
+      if (typeof baseSo === 'number' && Number.isFinite(baseSo)) {
+        for (const item of pitcherLine.milestoneWatch.items) {
+          if (item.stat !== 'SO') continue;
+          const prevVal = baseSo + prePaPitcherSo;
+          const newVal = baseSo + pitcherLine.so;
+          const mKey = `${pitcherLine.playerId}_${item.key}`;
+          if (
+            prevVal < item.mark &&
+            newVal >= item.mark &&
+            !(next.celebratedMilestoneKeys ?? []).includes(mKey)
+          ) {
+            (next.celebratedMilestoneKeys ??= []).push(mKey);
+            milestoneSuffixes.push(buildMilestonePlaySuffix('SO', item.mark));
+            if (!milestoneEvent) {
+              milestoneEvent = {
+                key: item.key,
+                playerId: pitcherLine.playerId,
+                playerName: pitcherLine.name,
+                stat: 'SO',
+                mark: item.mark,
+                label: item.label,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    if (milestoneSuffixes.length > 0) {
+      description = `${description} ${milestoneSuffixes.join(' ')}`;
+      bannerTone = 'gold';
+    }
+  }
+
   next.playCounter += 1;
   next.lastHitZone = hitZone;
   next.lastBannerText = crowdReactionTag
@@ -4112,6 +4692,7 @@ function stepSinglePlayMut(
     hitZone,
     crowdReaction,
     crowdReactionTag,
+    ...(milestoneEvent ? {milestoneEvent} : {}),
     bigMomentContext: {
       preInning: playInning,
       preIsTop: isTop,
@@ -4149,6 +4730,13 @@ export const BIG_MOMENT_PHRASES: Record<BigMomentKind, readonly string[]> = {
     'CLUTCH! WALK-OFF HEROICS!',
     'GAME OVER! WALK-OFF BEDLAM!',
   ],
+  MILESTONE: [
+    'MILESTONE! HISTORY MADE!',
+    'CAREER MARK! STANDING OVATION!',
+    'RECORD BOOK! ICONIC MOMENT!',
+    'HISTORY! FRAME THAT BASEBALL!',
+    'IMMORTALIZED! CAREER MILESTONE!',
+  ],
   GRAND_SLAM: [
     'GRAND SLAM! BASES CLEARED!',
     'SALAMI! FOUR RUNS ON ONE SWING!',
@@ -4181,6 +4769,7 @@ export const BIG_MOMENT_PHRASES: Record<BigMomentKind, readonly string[]> = {
 
 const BIG_MOMENT_CATEGORY_LABELS: Record<BigMomentKind, string> = {
   WALK_OFF: '★ WALK-OFF',
+  MILESTONE: '🏆 CAREER MILESTONE',
   GRAND_SLAM: '💥 GRAND SLAM',
   HOME_RUN: '⚾ HOME RUN',
   TEN_STRIKEOUTS: '🔥 10 STRIKEOUTS',
@@ -4188,7 +4777,8 @@ const BIG_MOMENT_CATEGORY_LABELS: Record<BigMomentKind, string> = {
 };
 
 const BIG_MOMENT_PRIORITY: Record<BigMomentKind, number> = {
-  WALK_OFF: 5,
+  WALK_OFF: 6,
+  MILESTONE: 5,
   GRAND_SLAM: 4,
   HOME_RUN: 3,
   TEN_STRIKEOUTS: 2,
@@ -4281,6 +4871,14 @@ function buildBigMomentSubtext(
     return `${entry.batterName} · ${playNoun} · ${scoreTag}`;
   }
 
+  if (kind === 'MILESTONE') {
+    const ev = entry.milestoneEvent;
+    if (ev) {
+      return `${ev.playerName} · ${ev.label} — ${halfLabel} ${innLabel}`;
+    }
+    return `${entry.batterName} · Career Milestone — ${halfLabel} ${innLabel}`;
+  }
+
   if (kind === 'GRAND_SLAM') {
     return `${entry.batterName} · Grand Slam${distTag} — ${halfLabel} ${innLabel}`;
   }
@@ -4323,42 +4921,51 @@ export function detectBigMomentFromEntries(
 
   for (const entry of entries) {
     const ctx = entry.bigMomentContext;
-    if (!ctx) continue;
+    const hasMilestone = Boolean(
+      ENABLE_CAREER_MILESTONE_STORIES && entry.milestoneEvent,
+    );
+    if (!ctx && !hasMilestone) continue;
 
     // Track 10-K milestone crossing once per pitcher per game regardless of whether a higher-priority play also occurs
-    const crossed10K =
-      entry.resultCode === 'SO' &&
-      ctx.prePitcherSo < 10 &&
-      ctx.postPitcherSo >= 10 &&
-      !triggered10KPitcherIds.has(ctx.pitcherId);
+    const crossed10K = Boolean(
+      ctx &&
+        entry.resultCode === 'SO' &&
+        ctx.prePitcherSo < 10 &&
+        ctx.postPitcherSo >= 10 &&
+        !triggered10KPitcherIds.has(ctx.pitcherId),
+    );
 
     let entryKind: BigMomentKind | null = null;
 
     // Strict specificity priority order
     if (
       entry.isWalkOff ||
-      (!ctx.preIsTop &&
+      (ctx &&
+        !ctx.preIsTop &&
         ctx.preInning >= 9 &&
         entry.homeScoreAfter > entry.awayScoreAfter &&
         ctx.preHomeRuns <= ctx.preAwayRuns)
     ) {
       entryKind = 'WALK_OFF';
+    } else if (hasMilestone) {
+      entryKind = 'MILESTONE';
     } else if (
+      ctx &&
       entry.resultCode === 'HR' &&
       ctx.preBases[0] &&
       ctx.preBases[1] &&
       ctx.preBases[2]
     ) {
       entryKind = 'GRAND_SLAM';
-    } else if (entry.resultCode === 'HR') {
+    } else if (ctx && entry.resultCode === 'HR') {
       entryKind = 'HOME_RUN';
     } else if (crossed10K) {
       entryKind = 'TEN_STRIKEOUTS';
-    } else if (isHighPressureStrikeout(entry)) {
+    } else if (ctx && isHighPressureStrikeout(entry)) {
       entryKind = 'HIGH_PRESSURE_K';
     }
 
-    if (crossed10K) {
+    if (crossed10K && ctx) {
       triggered10KPitcherIds.add(ctx.pitcherId);
     }
 
@@ -4939,6 +5546,37 @@ export function commitLiveGameToSeason(
   });
 
   const box = buildBoxScoreFromLiveGame(live, season.teams);
+  if (
+    !targetGame.isPostseason &&
+    !targetGame.isAllStar &&
+    !live.isPostseason &&
+    !live.isAllStar
+  ) {
+    try {
+      recordGameStreaks(homeTeam, awayTeam, box, {
+        isRegularSeason: true,
+        dayIndex: targetGame.dayIndex,
+        seasonYear: season.year,
+      });
+    } catch {}
+    // Live -> Wire dedup: record milestones celebrated live into announcedMilestoneKeys
+    // BEFORE simulateActiveDay runs evaluateDailyCareerMilestonesToWire!
+    if (
+      ENABLE_CAREER_MILESTONE_STORIES &&
+      Array.isArray(live.celebratedMilestoneKeys) &&
+      live.celebratedMilestoneKeys.length > 0
+    ) {
+      try {
+        hydrateSeasonLeagueWire(season);
+        const announced = (season.leagueWire!.announcedMilestoneKeys ??= []);
+        for (const mKey of live.celebratedMilestoneKeys) {
+          if (!announced.includes(mKey)) {
+            announced.push(mKey);
+          }
+        }
+      } catch {}
+    }
+  }
   targetGame.played = true;
   targetGame.awayScore = live.awayRuns;
   targetGame.homeScore = live.homeRuns;
@@ -4984,6 +5622,16 @@ export function commitLiveGameToSeason(
       const needed = Math.ceil(series.bestOf / 2);
       if (series.highWins >= needed) series.winnerId = series.highSeedTeamId;
       else if (series.lowWins >= needed) series.winnerId = series.lowSeedTeamId;
+      if (series.winnerId) {
+        try {
+          recordPlayoffSeriesResult(season, series);
+        } catch {}
+        if (series.round === 'CS' && series.winnerId === season.userTeamId) {
+          try {
+            recordSeasonMilestone(season, 'CHAMPIONSHIP');
+          } catch {}
+        }
+      }
     }
   }
 
@@ -4991,6 +5639,28 @@ export function commitLiveGameToSeason(
   const isUserGame =
     targetGame.awayTeamId === season.userTeamId ||
     targetGame.homeTeamId === season.userTeamId;
+  if (isUserGame && !targetGame.isAllStar && !live.isAllStar) {
+    try {
+      const userIsHome = targetGame.homeTeamId === season.userTeamId;
+      const userBatLines = userIsHome ? box.homeBatting : box.awayBatting;
+      const userPitchLines = userIsHome ? box.homePitching : box.awayPitching;
+      const homeRuns = (userBatLines ?? []).reduce(
+        (sum, l) => sum + (l.hr ?? 0),
+        0,
+      );
+      const strikeouts = (userPitchLines ?? []).reduce(
+        (sum, l) => sum + (l.so ?? 0),
+        0,
+      );
+      const userWonForTasks = userIsHome ? homeWon : !homeWon;
+      recordGameForTasks(season, {
+        won: userWonForTasks,
+        homeRuns,
+        strikeouts,
+        isRegularSeason: !targetGame.isPostseason && !live.isPostseason,
+      });
+    } catch {}
+  }
   let userWon: boolean | null = null;
   if (isUserGame) {
     const userIsHome = targetGame.homeTeamId === season.userTeamId;

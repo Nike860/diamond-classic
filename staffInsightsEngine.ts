@@ -81,7 +81,7 @@ function getInitialRoleStartDay(role: StaffRole, grade: number): number {
 }
 
 function isCoachFilledAndActive(coach: StaffMember | undefined): coach is StaffMember {
-  return Boolean(coach && !coach.vacant && !coach.contractExpired);
+  return Boolean(coach && !coach.vacant);
 }
 
 function hasRecentTopicMatch(
@@ -1047,7 +1047,7 @@ export function resetStaffInsightsForNewSeason(state: SeasonState): void {
  * Evaluates filled coaching roles (Manager, Hitting Coach, Pitching Coach,
  * Head Medical Trainer) once per simulated regular-season day and appends at
  * most 1–2 concise insights/suggestions scaled by each coach's 0–100 grade.
- * Vacant or expired roles stay 100% silent.
+ * Vacant roles stay 100% silent.
  */
 export function processDailyStaffInsights(
   state: SeasonState,
@@ -1075,7 +1075,7 @@ export function processDailyStaffInsights(
 
   for (const role of ACTIVE_COACH_ROLES) {
     const coach = getStaffByRole(userTeam.staff, role);
-    // Strictly silent when Vacant or Expired!
+    // Strictly silent when Vacant!
     if (!isCoachFilledAndActive(coach)) continue;
 
     const lastDay = lastDayMap[role];

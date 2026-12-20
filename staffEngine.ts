@@ -1,11 +1,7 @@
 import type {
-  FranchisePulse,
-  MarketDemandLevel,
-  NegotiationMood,
   Player,
   PlayerInjury,
   SeasonState,
-  StaffContractDemand,
   StaffMember,
   StaffRole,
   Team,
@@ -25,8 +21,6 @@ import {
 import {
   applyPulseDelta,
   clampNum,
-  formatCreditsM,
-  formatSalaryM,
   round1,
   round2,
 } from './franchiseEngine';
@@ -48,6 +42,13 @@ import {
   getPitcherMovement,
 } from './utils/pitcherRatings';
 import {assignDistinctPortraitSeedsForGroup} from './utils/portraitEngine';
+import {
+  ensureTrainingPoints,
+  hireCostTP,
+  refreshCostTP,
+  spendTrainingPoints,
+  TP_CONFIG,
+} from './trainingPointsEngine';
 
 // ============================================================================
 // STAFF ROLE METADATA & CONFIG
@@ -298,14 +299,18 @@ function pickStaffNameWithEthnicity(
   return {name: fallback, ethnicity: eth};
 }
 
-export function computeStaffSalaryM(role: StaffRole, grade: number): number {
-  const meta = STAFF_ROLE_META[role];
-  const norm = clampNum(grade, 0, 100) / 100;
-  // Smooth curve: elite 85+ staff command meaningful premium in Franchise Credits
-  const curved = Math.pow(norm, 1.45);
-  const raw = meta.minSalaryM + (meta.maxSalaryM - meta.minSalaryM) * curved;
-  return round1(clampNum(raw, meta.minSalaryM, meta.maxSalaryM));
+export function getStaffLevel(member: StaffMember | null | undefined): number {
+  return member ? Math.min(5, 1 + Math.max(0, member.investmentsCount ?? 0)) : 1;
 }
+
+const STAFF_MARKET_GRADE_BANDS: ReadonlyArray<readonly [number, number]> = [
+  [88, 97],
+  [79, 87],
+  [70, 78],
+  [60, 69],
+  [48, 59],
+  [35, 47],
+];
 
 export function createNeutralStaff(prefix = 'neutral'): TeamStaff {
   const mk = (role: StaffRole, name: string): StaffMember => {
@@ -316,15 +321,10 @@ export function createNeutralStaff(prefix = 'neutral'): TeamStaff {
       name,
       age: 50,
       grade: 50,
-      salary: computeStaffSalaryM(role, 50),
-      yearsRemaining: 2,
-      signedSeason: SEASON_YEAR,
       ethnicity: 'white',
       portraitSeed: seed,
       specialty: deriveStaffSpecialty(role, 50, seed),
       investmentsCount: 0,
-      demandBonus: 0,
-      contractExpired: false,
       vacant: false,
       fanSentiment: 62,
       morale: 70,
@@ -351,16 +351,11 @@ export function createVacantStaffPlaceholder(
     name: `Vacant ${meta.shortTitle} (Interim)`,
     age: 48,
     grade: 35,
-    salary: 0,
-    yearsRemaining: 0,
-    signedSeason: seasonYear,
     ethnicity: 'white',
     portraitSeed: hashString32(`${teamId}|${role}|vacant`) % 9999,
     specialty:
       'Temporary interim coverage running at Grade 35 until a full-time hire is signed from the Staff Market.',
     investmentsCount: 0,
-    demandBonus: 0,
-    contractExpired: false,
     vacant: true,
     fanSentiment: 35,
     morale: 50,
@@ -372,13 +367,12 @@ export function generateStaffMember(
   id: string,
   role: StaffRole,
   usedNames: Set<string>,
-  seasonYear: number,
+  _seasonYear: number,
   options?: {
     marketTier?: MarketTier;
     rng?: () => number;
     minGrade?: number;
     maxGrade?: number;
-    yearsRemaining?: number;
   },
 ): StaffMember {
   const rng = options?.rng ?? Math.random;
@@ -403,8 +397,6 @@ export function generateStaffMember(
   }
 
   const age = rngInt(rng, meta.minAge, meta.maxAge);
-  const salary = computeStaffSalaryM(role, grade);
-  const yearsRemaining = options?.yearsRemaining ?? rngInt(rng, 1, 5);
   const {name, ethnicity} = pickStaffNameWithEthnicity(rng, usedNames);
   const portraitSeed = rngInt(rng, 1, 9999);
 
@@ -414,15 +406,10 @@ export function generateStaffMember(
     name,
     age,
     grade,
-    salary,
-    yearsRemaining,
-    signedSeason: seasonYear,
     ethnicity,
     portraitSeed,
     specialty: deriveStaffSpecialty(role, grade, portraitSeed),
     investmentsCount: 0,
-    demandBonus: 0,
-    contractExpired: false,
     vacant: false,
   };
 }
@@ -480,28 +467,6 @@ export function generateTeamStaff(
   return staff;
 }
 
-/**
- * Guarantees that on fresh season creation, at least 2 of the user's 5 starting
- * staff members begin with `yearsRemaining: 1` so end-of-season contract decisions
- * are immediately meaningful in Season 1.
- */
-export function ensureStartingStaffExpirations(staff: TeamStaff): void {
-  const list = getTeamStaffList(staff);
-  const expiring = list.filter((s) => s.yearsRemaining <= 1);
-  if (expiring.length >= 2) return;
-
-  const nonExpiring = list.filter((s) => s.yearsRemaining > 1);
-  // Shuffle non-expiring and assign 1-year deals until 2 staffers are on expiring deals
-  for (let i = nonExpiring.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [nonExpiring[i], nonExpiring[j]] = [nonExpiring[j], nonExpiring[i]];
-  }
-  const needed = 2 - expiring.length;
-  for (let i = 0; i < Math.min(needed, nonExpiring.length); i++) {
-    nonExpiring[i].yearsRemaining = 1;
-  }
-}
-
 export function generateStaffMarket(
   usedNames: Set<string>,
   seasonYear: number,
@@ -509,19 +474,10 @@ export function generateStaffMarket(
 ): StaffMember[] {
   const gen = rng ?? Math.random;
   const market: StaffMember[] = [];
-  // 6 candidates per role spanning bargain (38-55), solid (58-74), strong (75-86), and elite (87-97)
-  const gradeBands: Array<[number, number]> = [
-    [88, 97],
-    [79, 87],
-    [70, 78],
-    [60, 69],
-    [48, 59],
-    [35, 47],
-  ];
 
   let seq = 0;
   for (const meta of STAFF_ROLE_LIST) {
-    for (const [minG, maxG] of gradeBands) {
+    for (const [minG, maxG] of STAFF_MARKET_GRADE_BANDS) {
       seq++;
       market.push(
         generateStaffMember(
@@ -557,32 +513,6 @@ export function getStaffByRole(
   return staff[STAFF_ROLE_META[role].staffKey];
 }
 
-export function getTeamStaffPayroll(team?: Team): number {
-  if (!team?.staff) return 0;
-  const total = getTeamStaffList(team.staff).reduce(
-    (sum, s) => sum + (s.vacant ? 0 : s.salary ?? 0),
-    0,
-  );
-  return round1(total);
-}
-
-export function getStaffBuyoutCostM(current: StaffMember): number {
-  if (current.vacant || current.contractExpired || current.yearsRemaining <= 0) {
-    return 0;
-  }
-  // Fair buyout: 50% of remaining contract value (capped gently so user can actively reshape staff)
-  const raw = current.salary * Math.max(1, current.yearsRemaining) * 0.5;
-  return round1(clampNum(raw, 0.4, 14.0));
-}
-
-export function getExpiredUserStaff(state: SeasonState): StaffMember[] {
-  const team = state.teams[state.userTeamId];
-  if (!team?.staff) return [];
-  return getTeamStaffList(team.staff).filter(
-    (s) => Boolean(s.contractExpired) && !s.vacant,
-  );
-}
-
 export function getVacantUserStaff(state: SeasonState): StaffMember[] {
   const team = state.teams[state.userTeamId];
   if (!team?.staff) return [];
@@ -590,62 +520,62 @@ export function getVacantUserStaff(state: SeasonState): StaffMember[] {
 }
 
 // ============================================================================
-// STAFF UPGRADES & TRAINING (INVEST / UPGRADE)
+// STAFF TRAINING POINTS (TP) 5-LEVEL UPGRADE SYSTEM
 // ============================================================================
 
-export interface StaffUpgradeSpec {
+export interface StaffTrainingSpec {
   canUpgrade: boolean;
+  level: number;
+  nextLevel: number | null;
+  costTP: number;
+  gainMin: number;
+  gainMax: number;
   reason?: string;
-  costM: number; // 2.5M CR .. 8.0M CR
-  gradeGain: number; // +3..+5 (clamped to cap at 100)
-  nextGrade: number;
-  demandBumpM: number; // +0.35M..+0.55M CR added to future contract demand
 }
 
-export function getStaffUpgradeSpec(member: StaffMember): StaffUpgradeSpec {
-  if (member.vacant) {
+export function getStaffTrainingSpec(
+  member: StaffMember | null | undefined,
+): StaffTrainingSpec {
+  if (!member || member.vacant) {
     return {
       canUpgrade: false,
-      reason: 'Hire a full-time staff member first.',
-      costM: 0,
-      gradeGain: 0,
-      nextGrade: member.grade,
-      demandBumpM: 0,
-    };
-  }
-  if (member.grade >= 100) {
-    return {
-      canUpgrade: false,
-      reason: 'Maximum Grade (100/100) reached.',
-      costM: 0,
-      gradeGain: 0,
-      nextGrade: 100,
-      demandBumpM: 0,
+      level: 1,
+      nextLevel: null,
+      costTP: 0,
+      gainMin: 0,
+      gainMax: 0,
+      reason: 'Vacant role',
     };
   }
 
-  const investments = member.investmentsCount ?? 0;
-  const gradeNorm = clampNum(member.grade, 20, 99) / 100;
-  const rawCost = 2.5 + Math.pow(gradeNorm, 1.55) * 4.5 + investments * 0.45;
-  const costM = round1(clampNum(rawCost, 2.5, 8.0));
+  const level = getStaffLevel(member);
+  if (level >= 5) {
+    return {
+      canUpgrade: false,
+      level: 5,
+      nextLevel: null,
+      costTP: 0,
+      gainMin: 0,
+      gainMax: 0,
+      reason: 'Max level (5/5)',
+    };
+  }
 
-  const rawGain = member.grade < 65 ? 5 : member.grade < 84 ? 4 : 3;
-  const nextGrade = Math.min(100, member.grade + rawGain);
-  const gradeGain = nextGrade - member.grade;
-
-  const demandBumpM =
-    member.role === 'MANAGER'
-      ? 0.55
-      : member.role === 'PITCHING_COACH' || member.role === 'HITTING_COACH'
-        ? 0.45
-        : 0.35;
+  const costTP = TP_CONFIG.upgradeCostsTP[level - 1];
+  const gainBand =
+    member.grade < 65
+      ? TP_CONFIG.gainBands.below65
+      : member.grade <= 84
+        ? TP_CONFIG.gainBands.from65To84
+        : TP_CONFIG.gainBands.from85Up;
 
   return {
-    canUpgrade: gradeGain > 0,
-    costM,
-    gradeGain,
-    nextGrade,
-    demandBumpM,
+    canUpgrade: true,
+    level,
+    nextLevel: level + 1,
+    costTP,
+    gainMin: gainBand.min,
+    gainMax: gainBand.max,
   };
 }
 
@@ -657,7 +587,10 @@ export function investInStaffUpgrade(
   message: string;
   newGrade?: number;
   gradeGain?: number;
-  costM?: number;
+  newLevel?: number;
+  costTP?: number;
+  role?: StaffRole;
+  specialtyUnlocked?: boolean;
 } {
   const team = state.teams[state.userTeamId];
   if (!team?.staff) {
@@ -666,29 +599,46 @@ export function investInStaffUpgrade(
   const meta = STAFF_ROLE_META[role];
   const member = team.staff[meta.staffKey];
   if (!member) {
-    return {ok: false, message: 'Staff member not found.'};
+    return {ok: false, message: 'Vacant role', role};
   }
 
-  const spec = getStaffUpgradeSpec(member);
+  const spec = getStaffTrainingSpec(member);
   if (!spec.canUpgrade) {
-    return {ok: false, message: spec.reason ?? 'Cannot upgrade staff member.'};
-  }
-
-  if (team.finances.cashReserve < spec.costM) {
     return {
       ok: false,
-      message: `Insufficient Operating Cash Reserve (need ${formatCreditsM(spec.costM)}, have ${formatCreditsM(team.finances.cashReserve)}).`,
+      message: spec.reason ?? 'Cannot train staff member.',
+      role,
+    };
+  }
+
+  const paid = spendTrainingPoints(
+    state,
+    spec.costTP,
+    `Trained ${meta.title} ${member.name} (Lv ${spec.level} → ${spec.nextLevel})`,
+  );
+  if (!paid) {
+    const balance = ensureTrainingPoints(state).balance;
+    return {
+      ok: false,
+      message: `Insufficient Training Points (need ${spec.costTP} TP, have ${balance} TP).`,
+      role,
+      costTP: spec.costTP,
     };
   }
 
   const prevGrade = member.grade;
-  team.finances.cashReserve = round2(team.finances.cashReserve - spec.costM);
-  team.finances.upgradeSpend = round2(team.finances.upgradeSpend + spec.costM);
+  const span = spec.gainMax - spec.gainMin + 1;
+  const rolledGain = spec.gainMin + Math.floor(Math.random() * span);
+  const nextGrade = Math.min(100, prevGrade + rolledGain);
+  const gradeGain = nextGrade - prevGrade;
 
-  member.grade = spec.nextGrade;
+  member.grade = nextGrade;
   member.investmentsCount = (member.investmentsCount ?? 0) + 1;
-  member.demandBonus = round2((member.demandBonus ?? 0) + spec.demandBumpM);
+  const newLevel = getStaffLevel(member);
+
+  let specialtyUnlocked = false;
   if (prevGrade < 88 && member.grade >= 88) {
+    specialtyUnlocked = true;
     member.specialty = deriveStaffSpecialty(
       member.role,
       member.grade,
@@ -696,11 +646,10 @@ export function investInStaffUpgrade(
     );
   }
 
-  const summary = `Staff Training (${formatCreditsM(spec.costM)}): ${meta.title} ${member.name} upgraded Grade ${prevGrade} → ${member.grade} (+${spec.gradeGain}). Future salary ask +${spec.demandBumpM.toFixed(2)}M CR.`;
+  const summary = `Staff Training (${spec.costTP} TP): ${meta.title} ${member.name} reached Lv ${newLevel}/5 — Grade ${prevGrade} → ${member.grade} (+${gradeGain})${specialtyUnlocked ? ' · Premier specialty unlocked!' : '.'}`;
 
   applyPulseDelta(state, {
     morale: 1,
-    owner: team.finances.cashReserve >= 8 ? 1 : 0,
     category: 'STAFF',
     summary,
   });
@@ -710,466 +659,83 @@ export function investInStaffUpgrade(
     ok: true,
     message: summary,
     newGrade: member.grade,
-    gradeGain: spec.gradeGain,
-    costM: spec.costM,
-  };
-}
-
-// ============================================================================
-// STAFF CONTRACT DEMAND & MULTI-ROUND EXTENSION NEGOTIATION ENGINE
-// ============================================================================
-
-export function computeStaffContractDemand(
-  member: StaffMember,
-  team?: Team | null,
-  pulse?: FranchisePulse,
-): StaffContractDemand {
-  const meta = STAFF_ROLE_META[member.role];
-  const baseGradeSalary = computeStaffSalaryM(member.role, member.grade);
-  const upgradePremiumM = round2(member.demandBonus ?? 0);
-  const investments = member.investmentsCount ?? 0;
-
-  // Age curve for preferred term and AAV
-  let askedYears = 3;
-  let ageMult = 1.0;
-  let ageFactorNote = '';
-  if (member.age <= 44) {
-    askedYears = member.grade >= 78 ? 5 : 4;
-    ageMult = 1.02;
-    ageFactorNote = `Age ${member.age} rising executive — targets ${askedYears}-yr security`;
-  } else if (member.age <= 57) {
-    askedYears = member.grade >= 82 ? 4 : 3;
-    ageMult = 1.05;
-    ageFactorNote = `Age ${member.age} prime tenure — commands peak annual rate`;
-  } else if (member.age <= 63) {
-    askedYears = 2;
-    ageMult = 0.97;
-    ageFactorNote = `Age ${member.age} seasoned veteran — prefers focused 2-yr term`;
-  } else {
-    askedYears = 1;
-    ageMult = 0.9;
-    ageFactorNote = `Age ${member.age} elder statesman — seeks 1-yr year-to-year pact`;
-  }
-
-  // Team performance & clubhouse environment
-  let perfMult = 1.0;
-  let perfFactorNote = 'Standard market valuation for club tenure';
-  if (team) {
-    const games = team.wins + team.losses;
-    const winPct = games > 0 ? team.wins / games : 0.5;
-    const morale = pulse?.teamMorale ?? 68;
-    if (games >= 20 && winPct >= 0.56) {
-      perfMult = 1.06;
-      perfFactorNote = `Winning ${team.wins}-${team.losses} campaign raises market stock (+6%)`;
-    } else if (games >= 20 && winPct <= 0.42) {
-      perfMult = morale < 55 ? 1.05 : 0.97;
-      perfFactorNote =
-        morale < 55
-          ? `Tough ${team.wins}-${team.losses} season & low morale adds retention premium`
-          : `Rebuilding ${team.wins}-${team.losses} finish moderates market ask`;
-    } else if (morale >= 76) {
-      perfMult = 0.97;
-      perfFactorNote = `Strong clubhouse culture encourages a modest hometown discount`;
-    }
-  }
-
-  const rawAsk = baseGradeSalary * ageMult * perfMult + upgradePremiumM;
-  const askedSalary = round1(
-    clampNum(rawAsk, meta.minSalaryM, meta.maxSalaryM + 3.8),
-  );
-
-  const marketDemand: MarketDemandLevel =
-    member.grade >= 82 || investments >= 2
-      ? 'High'
-      : member.grade >= 62
-        ? 'Moderate'
-        : 'Low';
-
-  const upgradeNote =
-    investments > 0
-      ? `${investments} club training ${investments === 1 ? 'investment' : 'investments'} raised next-contract ask by +${upgradePremiumM.toFixed(2)}M CR/yr`
-      : 'No training upgrade surcharge yet';
-
-  return {
-    askedSalary,
-    askedYears,
-    baseGradeSalary,
-    upgradePremiumM,
-    ageFactorNote,
-    perfFactorNote,
-    upgradeNote,
-    marketDemand,
-  };
-}
-
-export function previewStaffOfferLikelihood(
-  member: StaffMember,
-  demand: StaffContractDemand,
-  offeredSalary: number,
-  offeredYears: number,
-  pulse?: FranchisePulse,
-): {likelihoodPct: number; mood: NegotiationMood} {
-  const aavRatio = offeredSalary / Math.max(0.5, demand.askedSalary);
-  const yrDiff = offeredYears - demand.askedYears;
-
-  let termAdj = 0;
-  if (yrDiff === 0) {
-    termAdj = 0.03;
-  } else if (member.age <= 48) {
-    termAdj = yrDiff > 0 ? Math.min(0.05, yrDiff * 0.02) : yrDiff * 0.05;
-  } else if (member.age >= 61) {
-    termAdj = yrDiff < 0 ? -Math.abs(yrDiff) * 0.025 : -yrDiff * 0.03;
-  } else {
-    termAdj = -Math.abs(yrDiff) * 0.035;
-  }
-
-  const moraleAdj = ((pulse?.teamMorale ?? 68) - 65) * 0.0012;
-  const composite = aavRatio + termAdj + moraleAdj;
-  const likelihoodPct = Math.round(
-    clampNum((composite - 0.72) / 0.31, 0, 1) * 100,
-  );
-
-  let mood: NegotiationMood = 'Reluctant';
-  if (composite >= 0.99) mood = 'Eager';
-  else if (composite >= 0.88) mood = 'Considering';
-  else mood = 'Reluctant';
-
-  return {likelihoodPct, mood};
-}
-
-export interface StaffOfferEvaluationResult {
-  accepted: boolean;
-  walkedAway: boolean;
-  mood: NegotiationMood;
-  likelihoodPct: number;
-  patienceCost: number;
-  counterSalary: number;
-  counterYears: number;
-  feedbackText: string;
-}
-
-export function evaluateStaffContractOffer(
-  member: StaffMember,
-  demand: StaffContractDemand,
-  offeredSalary: number,
-  offeredYears: number,
-  patienceLeft: number,
-  pulse?: FranchisePulse,
-): StaffOfferEvaluationResult {
-  const preview = previewStaffOfferLikelihood(
-    member,
-    demand,
-    offeredSalary,
-    offeredYears,
-    pulse,
-  );
-  const aavRatio = offeredSalary / Math.max(0.5, demand.askedSalary);
-  const meta = STAFF_ROLE_META[member.role];
-  const investments = member.investmentsCount ?? 0;
-
-  const acceptThreshold =
-    demand.marketDemand === 'High'
-      ? 90
-      : demand.marketDemand === 'Low'
-        ? 80
-        : 85;
-
-  if (
-    preview.likelihoodPct >= acceptThreshold ||
-    (preview.likelihoodPct >= acceptThreshold - 9 &&
-      Math.random() * 100 < preview.likelihoodPct - 6)
-  ) {
-    return {
-      accepted: true,
-      walkedAway: false,
-      mood: 'Accepted',
-      likelihoodPct: 100,
-      patienceCost: 0,
-      counterSalary: offeredSalary,
-      counterYears: offeredYears,
-      feedbackText: `"Agreed! ${formatSalaryM(offeredSalary)} over ${offeredYears} ${offeredYears === 1 ? 'year' : 'years'} reflects my Grade ${member.grade} track record as ${meta.title}. Excited to keep building here."`,
-    };
-  }
-
-  const severeLowball = aavRatio < 0.72;
-  const patienceCost = severeLowball ? 2 : 1;
-  const remainingAfter = patienceLeft - patienceCost;
-
-  const counterSalary = round1(
-    Math.max(
-      offeredSalary + 0.1,
-      aavRatio >= 0.86
-        ? demand.askedSalary * 0.96
-        : demand.askedSalary * 0.985,
-    ),
-  );
-  const counterYears = demand.askedYears;
-
-  const upgradeRef =
-    investments > 0
-      ? ` after ${investments} advanced training ${investments === 1 ? 'upgrade' : 'upgrades'}`
-      : '';
-
-  if (remainingAfter <= 0) {
-    return {
-      accepted: false,
-      walkedAway: true,
-      mood: 'Walked Away',
-      likelihoodPct: preview.likelihoodPct,
-      patienceCost,
-      counterSalary,
-      counterYears,
-      feedbackText: severeLowball
-        ? `"${formatSalaryM(offeredSalary)} is well below what a Grade ${member.grade} ${meta.title} earns${upgradeRef}. I'm stepping away from extension talks."`
-        : `"We couldn't bridge the gap to ${formatSalaryM(counterSalary)} over ${counterYears} ${counterYears === 1 ? 'yr' : 'yrs'}. You can revisit or explore the Staff Market."`,
-    };
-  }
-
-  let feedbackText = '';
-  if (severeLowball) {
-    feedbackText = `"Respectfully, ${formatSalaryM(offeredSalary)} undervalues a Grade ${member.grade} ${meta.title}${upgradeRef}. I'm looking closer to ${formatSalaryM(counterSalary)} for ${counterYears} ${counterYears === 1 ? 'yr' : 'yrs'}."`;
-  } else if (offeredYears !== demand.askedYears && aavRatio >= 0.9) {
-    feedbackText = `"The annual rate of ${formatSalaryM(offeredSalary)} is close, but at age ${member.age} I really want a ${counterYears}-year commitment around ${formatSalaryM(counterSalary)}."`;
-  } else {
-    feedbackText = `"With a Grade ${member.grade} profile${upgradeRef}, competing clubs will pay near ${formatSalaryM(counterSalary)} over ${counterYears} ${counterYears === 1 ? 'yr' : 'yrs'}."`;
-  }
-
-  return {
-    accepted: false,
-    walkedAway: false,
-    mood: preview.mood,
-    likelihoodPct: preview.likelihoodPct,
-    patienceCost,
-    counterSalary,
-    counterYears,
-    feedbackText,
-  };
-}
-
-export function applyStaffContractExtension(
-  state: SeasonState,
-  role: StaffRole,
-  salaryM: number,
-  years: number,
-  demand: StaffContractDemand,
-): {ok: boolean; message: string} {
-  const team = state.teams[state.userTeamId];
-  if (!team?.staff) return {ok: false, message: 'Club staff not found.'};
-  const meta = STAFF_ROLE_META[role];
-  const member = team.staff[meta.staffKey];
-  if (!member || member.vacant) {
-    return {ok: false, message: 'No active staff member in this role.'};
-  }
-
-  const prevSalary = member.salary;
-  member.salary = round1(salaryM);
-  member.yearsRemaining = clampNum(Math.round(years), 1, 5);
-  member.signedSeason = state.year;
-  member.contractExpired = false;
-  member.vacant = false;
-  // Upgrade premium is now baked into their newly signed contract salary
-  member.demandBonus = 0;
-
-  const fanDelta = member.grade >= 82 ? 2 : 0;
-  const moraleDelta = 2;
-  const ownerDelta = salaryM <= demand.askedSalary ? 1 : -1;
-
-  const summary = `Re-signed ${meta.title} ${member.name} (Grade ${member.grade}) to ${formatSalaryM(member.salary)} / ${member.yearsRemaining}y (prev ${formatSalaryM(prevSalary)}).`;
-  applyPulseDelta(state, {
-    fan: fanDelta,
-    morale: moraleDelta,
-    owner: ownerDelta,
-    category: 'STAFF',
-    summary,
-  });
-  state.lastSimSummary = summary;
-  return {ok: true, message: summary};
-}
-
-export function letStaffMemberWalk(
-  state: SeasonState,
-  role: StaffRole,
-): {ok: boolean; message: string} {
-  const team = state.teams[state.userTeamId];
-  if (!team?.staff) return {ok: false, message: 'Club staff not found.'};
-  const meta = STAFF_ROLE_META[role];
-  const current = team.staff[meta.staffKey];
-  if (!current || current.vacant) {
-    return {ok: false, message: 'Role is already vacant.'};
-  }
-
-  // Send departing staff member to the Staff Market with updated market valuation
-  const marketDemand = computeStaffContractDemand(current, team, state.pulse);
-  state.staffMarket.unshift({
-    ...current,
-    salary: marketDemand.askedSalary,
-    yearsRemaining: marketDemand.askedYears,
-    contractExpired: false,
-    vacant: false,
-    demandBonus: 0,
-  });
-
-  // Mark role vacant with safe interim coverage
-  team.staff[meta.staffKey] = createVacantStaffPlaceholder(
-    team.id,
+    gradeGain,
+    newLevel,
+    costTP: spec.costTP,
     role,
-    state.year,
-  );
-
-  const fanDelta = current.grade >= 85 ? -2 : 0;
-  const moraleDelta = current.grade >= 80 ? -2 : -1;
-  const summary = `Let ${meta.title} ${current.name} (Grade ${current.grade}) walk to the Staff Market. Position is now Vacant (Interim Grade 35) until filled.`;
-
-  applyPulseDelta(state, {
-    fan: fanDelta,
-    morale: moraleDelta,
-    owner: 0,
-    category: 'STAFF',
-    summary,
-  });
-  state.lastSimSummary = summary;
-  return {ok: true, message: summary};
+    specialtyUnlocked,
+  };
 }
 
 // ============================================================================
-// END-OF-SEASON STAFF CONTRACT EVALUATION (ALL 30 CLUBS)
+// END-OF-SEASON STAFF AGING, RETIREMENTS & GRADE DRIFT (AI CLUBS ONLY)
 // ============================================================================
 
-export function processEndOfSeasonStaffContracts(
-  state: SeasonState,
-): StaffMember[] {
+export function processEndOfSeasonStaffChanges(state: SeasonState): string[] {
   if (state.offseasonStaffEvaluated) {
-    return getExpiredUserStaff(state);
+    return [];
   }
   state.offseasonStaffEvaluated = true;
 
-  const userExpired: StaffMember[] = [];
+  const notes: string[] = [];
   const usedNames = collectAllNames(state);
 
   for (const tid of state.teamOrder) {
+    // User's club is completely untouched
+    if (tid === state.userTeamId) continue;
     const team = state.teams[tid];
     if (!team?.staff) continue;
-    const isUser = tid === state.userTeamId;
 
     for (const meta of STAFF_ROLE_LIST) {
       const member = team.staff[meta.staffKey];
       if (!member || member.vacant) continue;
 
-      member.yearsRemaining = Math.max(0, (member.yearsRemaining ?? 1) - 1);
+      member.age = (member.age ?? 48) + 1;
 
-      if (member.yearsRemaining <= 0) {
-        if (isUser) {
-          member.contractExpired = true;
-          userExpired.push(member);
+      if (member.age >= 66 && Math.random() < 0.5) {
+        const retiredName = member.name;
+        const mktIdx = (state.staffMarket ?? []).findIndex(
+          (c) => c.role === meta.role,
+        );
+        let replacement: StaffMember;
+        if (mktIdx >= 0) {
+          const [hired] = state.staffMarket.splice(mktIdx, 1);
+          replacement = {
+            ...hired,
+            investmentsCount: 0,
+            vacant: false,
+          };
         } else {
-          // AI clubs automatically retain strong staff or hire a replacement
-          if (member.grade >= 62 && Math.random() < 0.78) {
-            const dem = computeStaffContractDemand(member, team);
-            member.salary = dem.askedSalary;
-            member.yearsRemaining = dem.askedYears;
-            member.signedSeason = state.year;
-            member.contractExpired = false;
-            member.demandBonus = 0;
-          } else {
-            const mktIdx = state.staffMarket.findIndex(
-              (c) => c.role === meta.role,
-            );
-            if (mktIdx >= 0) {
-              const [hired] = state.staffMarket.splice(mktIdx, 1);
-              team.staff[meta.staffKey] = {
-                ...hired,
-                signedSeason: state.year,
-                contractExpired: false,
-                vacant: false,
-              };
-            } else {
-              team.staff[meta.staffKey] = generateStaffMember(
-                `${team.id}_st_${meta.role.toLowerCase()}_${state.year + 1}`,
-                meta.role,
-                usedNames,
-                state.year + 1,
-                {marketTier: team.finances?.marketTier ?? 'Mid'},
-              );
-            }
-          }
+          replacement = generateStaffMember(
+            `${team.id}_st_${meta.role.toLowerCase()}_${state.year + 1}`,
+            meta.role,
+            usedNames,
+            state.year + 1,
+            {marketTier: team.finances?.marketTier ?? 'Mid'},
+          );
+          replacement.investmentsCount = 0;
         }
-      }
-    }
-  }
-
-  if (userExpired.length > 0) {
-    const names = userExpired
-      .map((s) => `${STAFF_ROLE_META[s.role].shortTitle} ${s.name}`)
-      .join(', ');
-    applyPulseDelta(state, {
-      category: 'STAFF',
-      summary: `End of ${state.year} Season: ${userExpired.length} staff ${userExpired.length === 1 ? 'contract expired' : 'contracts expired'} (${names}). Review to negotiate extensions or let walk.`,
-    });
-  }
-
-  return userExpired;
-}
-
-/**
- * Ensures every role on the user's club is filled before starting the next season
- * if the manager clicks Advance to Next Season with unresolved vacancies or expirations.
- */
-export function autoResolveUnresolvedUserStaff(state: SeasonState): string[] {
-  const team = state.teams[state.userTeamId];
-  if (!team?.staff) return [];
-  const actions: string[] = [];
-  const usedNames = collectAllNames(state);
-
-  for (const meta of STAFF_ROLE_LIST) {
-    const cur = team.staff[meta.staffKey];
-    if (!cur || cur.vacant || cur.contractExpired || cur.yearsRemaining <= 0) {
-      // If expired (not let walk), release them to market first
-      if (cur && !cur.vacant && cur.contractExpired) {
-        const dem = computeStaffContractDemand(cur, team, state.pulse);
-        state.staffMarket.push({
-          ...cur,
-          salary: dem.askedSalary,
-          yearsRemaining: dem.askedYears,
-          contractExpired: false,
-          vacant: false,
-          demandBonus: 0,
-        });
-      }
-      // Hire best affordable candidate from Staff Market for this role
-      const candidates = state.staffMarket
-        .filter((c) => c.role === meta.role)
-        .sort((a, b) => b.grade - a.grade);
-      const chosen =
-        candidates.find((c) => c.salary <= meta.maxSalaryM * 0.8) ??
-        candidates[0];
-      if (chosen) {
-        const idx = state.staffMarket.findIndex((c) => c.id === chosen.id);
-        if (idx >= 0) state.staffMarket.splice(idx, 1);
-        team.staff[meta.staffKey] = {
-          ...chosen,
-          signedSeason: state.year + 1,
-          contractExpired: false,
-          vacant: false,
-        };
-        actions.push(
-          `Auto-filled ${meta.title}: signed ${chosen.name} (Grade ${chosen.grade}, ${formatSalaryM(chosen.salary)}/${chosen.yearsRemaining}y).`,
+        team.staff[meta.staffKey] = replacement;
+        notes.push(
+          `${team.code} ${meta.shortTitle}: ${retiredName} retired (age ${member.age}); replaced by ${replacement.name} (Grade ${replacement.grade}).`,
         );
+        continue;
+      }
+
+      let drift = 0;
+      if (member.age < 48 && member.grade < 85) {
+        drift = 1 + Math.floor(Math.random() * 2); // +1 to +2
+      } else if (member.age > 60) {
+        drift = -(1 + Math.floor(Math.random() * 3)); // -1 to -3
       } else {
-        const fresh = generateStaffMember(
-          `${team.id}_st_${meta.role.toLowerCase()}_${state.year + 1}`,
-          meta.role,
-          usedNames,
-          state.year + 1,
-          {marketTier: team.finances?.marketTier ?? 'Mid'},
-        );
-        team.staff[meta.staffKey] = fresh;
-        actions.push(
-          `Auto-filled ${meta.title}: signed ${fresh.name} (Grade ${fresh.grade}).`,
-        );
+        drift = Math.floor(Math.random() * 2); // 0 to +1
       }
+      member.grade = clampNum(member.grade + drift, 20, 99);
+      member.investmentsCount = 0;
     }
   }
-  return actions;
+
+  return notes;
 }
 
 // ============================================================================
@@ -1581,70 +1147,76 @@ export function getScoutedPlayerView(
 
 export function hireStaffReplacement(
   state: SeasonState,
+  role: StaffRole,
   candidateId: string,
-): {ok: boolean; message: string} {
+): {
+  ok: boolean;
+  message: string;
+  costTP?: number;
+  hired?: StaffMember;
+} {
   const team = state.teams[state.userTeamId];
   if (!team || !team.staff) {
     return {ok: false, message: 'Club staff record not available.'};
   }
-  const idx = (state.staffMarket ?? []).findIndex((c) => c.id === candidateId);
+  const idx = (state.staffMarket ?? []).findIndex(
+    (c) => c.id === candidateId && c.role === role,
+  );
   if (idx < 0) {
     return {ok: false, message: 'Staff candidate is no longer available.'};
   }
 
   const candidate = state.staffMarket[idx];
-  const meta = STAFF_ROLE_META[candidate.role];
+  const meta = STAFF_ROLE_META[role];
   const current = team.staff[meta.staffKey];
-  const buyoutCost = current ? getStaffBuyoutCostM(current) : 0;
+  const candidateLevel = getStaffLevel(candidate);
+  const costTP = hireCostTP(candidate.grade, candidateLevel);
 
-  if (team.finances.cashReserve < buyoutCost) {
+  const paid = spendTrainingPoints(
+    state,
+    costTP,
+    `Hired ${meta.title} ${candidate.name} (Grade ${candidate.grade}, Lv ${candidateLevel})`,
+  );
+  if (!paid) {
+    const balance = ensureTrainingPoints(state).balance;
     return {
       ok: false,
-      message: `Insufficient Operating Cash Reserve for ${formatCreditsM(buyoutCost)} contract buyout (have ${formatCreditsM(team.finances.cashReserve)}).`,
+      message: `Insufficient Training Points (need ${costTP} TP, have ${balance} TP).`,
+      costTP,
     };
   }
 
-  // Deduct buyout cleanly from Operating Cash Reserve
-  team.finances.cashReserve = round2(team.finances.cashReserve - buyoutCost);
-
-  // Remove candidate from market and assign to club
+  // Remove candidate from market and assign to club keeping level intact
   state.staffMarket.splice(idx, 1);
   const freshSentiment = clampFanSentiment(
     60 + Math.round((candidate.grade - 62) * 0.28),
   );
   const hired: StaffMember = {
     ...candidate,
-    signedSeason: state.year,
-    contractExpired: false,
     vacant: false,
     investmentsCount: candidate.investmentsCount ?? 0,
-    demandBonus: 0,
     fanSentiment: freshSentiment,
     morale: 74,
   };
   hired.fanPulse = buildStaffFanPulse(hired, team, state);
   team.staff[meta.staffKey] = hired;
 
-  // Return outgoing non-vacant staffer to the market pool, and ensure role depth >= 5
+  // Return outgoing non-vacant staffer to the market pool with investmentsCount intact
   if (current && !current.vacant) {
     state.staffMarket.push({
       ...current,
-      yearsRemaining: clampNum(Math.max(2, current.yearsRemaining), 2, 4),
-      contractExpired: false,
+      investmentsCount: current.investmentsCount ?? 0,
       vacant: false,
-      demandBonus: 0,
     });
   }
 
-  const sameRoleCount = state.staffMarket.filter(
-    (m) => m.role === candidate.role,
-  ).length;
+  const sameRoleCount = state.staffMarket.filter((m) => m.role === role).length;
   if (sameRoleCount < 5) {
     const usedNames = collectAllNames(state);
     state.staffMarket.push(
       generateStaffMember(
         `st_mkt_${state.year}_${Date.now()}_${Math.floor(Math.random() * 999)}`,
-        candidate.role,
+        role,
         usedNames,
         state.year,
       ),
@@ -1656,19 +1228,14 @@ export function hireStaffReplacement(
     gradeDiff >= 15 ? 3 : gradeDiff >= 7 ? 1 : gradeDiff <= -12 ? -2 : 0;
   const moraleDelta =
     gradeDiff >= 12 ? 3 : gradeDiff >= 5 ? 1 : gradeDiff <= -10 ? -2 : 0;
-  const ownerDelta =
-    buyoutCost >= 8
-      ? -2
-      : gradeDiff >= 10 && team.finances.cashReserve >= 8
-        ? 1
-        : 0;
+  const ownerDelta = gradeDiff >= 10 ? 1 : 0;
 
   const replaceNote =
     current && !current.vacant
-      ? `replacing ${current.name}${buyoutCost > 0 ? ` (${formatCreditsM(buyoutCost)} buyout)` : ' (expired deal)'}`
-      : 'filling vacant role (0.0M CR buyout)';
+      ? `replacing ${current.name} (returned to market at Lv ${getStaffLevel(current)})`
+      : 'filling vacant role';
 
-  const summary = `Hired ${meta.title} ${hired.name} (Grade ${hired.grade}, ${hired.salary.toFixed(1)}M CR/${hired.yearsRemaining}y), ${replaceNote}.`;
+  const summary = `Hired ${meta.title} ${hired.name} (Grade ${hired.grade}, Lv ${candidateLevel}, ${costTP} TP), ${replaceNote}.`;
 
   applyPulseDelta(state, {
     fan: fanDelta,
@@ -1679,7 +1246,68 @@ export function hireStaffReplacement(
   });
   state.lastSimSummary = summary;
 
-  return {ok: true, message: summary};
+  return {ok: true, message: summary, costTP, hired};
+}
+
+export function refreshStaffMarket(
+  state: SeasonState,
+  role: StaffRole,
+): {
+  ok: boolean;
+  message: string;
+  costTP: number;
+  refreshesThisSeason: number;
+  candidates: StaffMember[];
+} {
+  const tp = ensureTrainingPoints(state);
+  const costTP = refreshCostTP(tp.refreshesThisSeason);
+  const meta = STAFF_ROLE_META[role];
+
+  const paid = spendTrainingPoints(
+    state,
+    costTP,
+    `Refreshed ${meta.title} Staff Market`,
+  );
+  if (!paid) {
+    return {
+      ok: false,
+      message: `Insufficient Training Points (need ${costTP} TP, have ${tp.balance} TP).`,
+      costTP,
+      refreshesThisSeason: tp.refreshesThisSeason,
+      candidates: (state.staffMarket ?? []).filter((c) => c.role === role),
+    };
+  }
+
+  const usedNames = collectAllNames(state);
+  const newCandidates: StaffMember[] = [];
+  const stamp = Date.now();
+  STAFF_MARKET_GRADE_BANDS.forEach(([minG, maxG], idx) => {
+    newCandidates.push(
+      generateStaffMember(
+        `st_mkt_${state.year}_${role.toLowerCase()}_${stamp}_${idx + 1}`,
+        role,
+        usedNames,
+        state.year,
+        {minGrade: minG, maxGrade: maxG},
+      ),
+    );
+  });
+  assignDistinctPortraitSeedsForGroup(newCandidates, {isCoach: true});
+
+  const otherRoles = (state.staffMarket ?? []).filter((c) => c.role !== role);
+  state.staffMarket = [...otherRoles, ...newCandidates];
+  tp.refreshesThisSeason += 1;
+
+  const summary = `Refreshed ${meta.title} market (${costTP} TP) — ${newCandidates.length} new candidates available.`;
+  state.lastSimSummary = summary;
+
+  return {
+    ok: true,
+    message: summary,
+    costTP,
+    refreshesThisSeason: tp.refreshesThisSeason,
+    candidates: newCandidates,
+  };
 }
 
 /**
@@ -1711,7 +1339,6 @@ export function replaceStaffMemberMidSeason(
       marketTier: team.finances?.marketTier ?? 'Mid',
       minGrade,
       maxGrade,
-      yearsRemaining: 2,
     },
   );
   replacement.fanSentiment = clampFanSentiment(initialFanSentiment);
@@ -1724,10 +1351,8 @@ export function replaceStaffMemberMidSeason(
   if (current && !current.vacant) {
     state.staffMarket.push({
       ...current,
-      yearsRemaining: clampNum(Math.max(2, current.yearsRemaining), 2, 3),
-      contractExpired: false,
+      investmentsCount: current.investmentsCount ?? 0,
       vacant: false,
-      demandBonus: 0,
       fanSentiment: clampFanSentiment(Math.max(35, current.fanSentiment ?? 40)),
       morale: 62,
       fanPulse: buildStaffFanPulse(current, null),
@@ -2144,12 +1769,10 @@ function hydrateStaffMemberFields(member: StaffMember): void {
   if (typeof member.investmentsCount !== 'number') {
     member.investmentsCount = 0;
   }
-  if (typeof member.demandBonus !== 'number') {
-    member.demandBonus = 0;
-  }
-  if (typeof member.contractExpired !== 'boolean') {
-    member.contractExpired = false;
-  }
+  member.salary = 0;
+  member.yearsRemaining = 0;
+  member.contractExpired = false;
+  member.demandBonus = 0;
   if (typeof member.vacant !== 'boolean') {
     member.vacant = false;
   }
@@ -2222,6 +1845,12 @@ export function hydrateSeasonStaffAndInjuries(state: SeasonState): SeasonState {
 
   if (typeof state.offseasonStaffEvaluated !== 'boolean') {
     state.offseasonStaffEvaluated = false;
+  }
+
+  try {
+    ensureTrainingPoints(state);
+  } catch {
+    // Keep save hydration resilient
   }
 
   return state;
