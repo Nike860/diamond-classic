@@ -6,16 +6,14 @@
 > - **Safety:** Preserve existing state/save schemas and UI orientation/layout behavior.
 
 ## 1. Architecture & Core Specs
-- **Repo:** `diamond-classic` (TypeScript / React `.tsx`, currently flat in the repo root).
-- **League Structure:** 30 teams, 2 leagues, 6 divisions.
-- **Season Loop:** 162-game regular season, All-Star Game, playoffs, and mid-season draft.
-- **Core Modules Visible:** `App.tsx`, `GameDayView.tsx`, `GameDayStadiumLayer.tsx`, `DashboardViews.tsx`, `DashboardModals.tsx`, `FranchiseViews.tsx`, `DraftView.tsx`, `GMContractOffersPanel.tsx`, `BackgroundMusic.tsx`.
-- **Target / Platform:** Exported from Google Play Playground to GitHub.
-
+- **Repo:** `diamond-classic` (TypeScript / React `.tsx`).
+- **Entry & Orchestrator:** `index.tsx` mounts `App.tsx` (central state owner, no router; tab/viewMode-driven).
+- **Simulation Engines (root):** `baseballEngine.ts`, `baseballTypes.ts`, `constants.ts`, `liveGameEngine.ts`, `defenseEngine.ts`, `franchiseEngine.ts`, `draftAndMinorsEngine.ts`, `tradeEngine.ts`, `dilemmaEngine.ts`, `aiManagerEngine.ts`, `leagueWireEngine.ts`, `gmCareerEngine.ts`, `historyAndRecordsEngine.ts`, `staffEngine.ts`, `rosterLegality.ts`.
+- **Core UI Views:** `GameDayView.tsx`, `GameDayStadiumLayer.tsx`, `DashboardViews.tsx`, `DashboardModals.tsx`, `FranchiseViews.tsx`, `DraftView.tsx`, `GMContractOffersPanel.tsx`, `ClubhouseHubView.tsx`, `SeasonSelectorView.tsx`, `HistoryView.tsx`, `LeagueWireView.tsx`, `BackgroundMusic.tsx`, `lazyViews.tsx`.
 ## 2. Current Milestone
-- **Active Goal:** Confirm all export/config files are present and map simulation vs. UI state flow.
-- **Files Involved:** `App.tsx`, `GameDayView.tsx`, `DashboardViews.tsx`
-- **Constraints:** Keep mobile UI readable without overlapping elements; do not break recent uploads.
+- **Active Goal:** Restore missing project scaffold (`package.json`, `index.html`, `vite.config.ts`) and align `./components/` import paths so the repo builds cleanly locally.
+- **Files Involved:** `App.tsx`, `lazyViews.tsx`, `tsconfig.json` (plus moving UI files into `components/` OR updating imports).
+- **Constraints:** Do not alter any game logic or simulation engines while fixing the build structure.
 
 ## 3. Backlog (Next Up)
 - [ ] Run initial codebase audit with OpenCode (`plan` mode) to verify entry point and missing config files
@@ -29,7 +27,8 @@
 - **OpenCode (`plan` → `build`):** Reading the repo, making multi-file edits, running tests, and committing changes.
 
 ## 5. Known Bugs / Tech Debt
-- Verify whether `package.json`, `tsconfig.json`, and entry/build scripts are present below the fold in the root directory.
+- Missing `package.json`, lockfile, `vite.config.*`, and `index.html` in repo root.
+- Import mismatch: `App.tsx` imports `./components/...`, but `.tsx` files are currently flat in the repo root.
 
 ## 6. Session Handoff Log
 - **2026-12-20:** GitHub upload — Re-uploaded `diamond-classic` `.tsx` files (`fa8b386`) — Add `PROJECT_PLAN.md` and run OpenCode `plan` audit.
