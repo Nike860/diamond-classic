@@ -86,7 +86,7 @@ function getActiveTvScope(): HTMLElement | null {
  * with `tv.tsx` (`useTvFocusRover`, `useTvModalStack`, and `TvScrollArea`).
  */
 export function useOverlayFocusNavigation(
-  containerRef: RefObject<HTMLElement>,
+  containerRef: RefObject<HTMLElement | null>,
   autoFocus = true,
 ): void {
   useEffect(() => {
@@ -189,7 +189,7 @@ export function useOverlayFocusNavigation(
  * close the dialog on `START` screens, while keeping `cancel` / `close`
  * fallback listeners for engines without `closedby`.
  */
-export function useModalDialog(dialogRef: RefObject<HTMLDialogElement>): void {
+export function useModalDialog(dialogRef: RefObject<HTMLDialogElement | null>): void {
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -628,7 +628,7 @@ export const useInput = (
  * No asset files, no network: every sound is synthesized on the fly. Import the
  * shared `gameAudio` singleton, insert required SFX methods, and call them:
  *
- *   import { gameAudio } from './utils/helper';
+ *   import { gameAudio } from './helper';
  *
  *   // After inserting playArcadeLaser:
  *   gameAudio.playArcadeLaser();         // on shoot

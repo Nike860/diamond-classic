@@ -228,14 +228,13 @@ export function usePlayground(options?: {enabled?: boolean}) {
 
         if (isSandboxPreview) {
           console.log(
-            '🔌 [usePlayground] Local or Preview environment. Loading Fake SDK...',
+            '[usePlayground] Local or preview environment detected. Playground SDK disabled.',
           );
-          // @ts-ignore - Dynamic import
-          const module = await import('./playground-fake');
-          (window as any).PlaygroundSDK = module.FakePlaygroundSDK;
-        } else {
-          await loadScript();
+          bufferedSdk.markUnavailable();
+          return;
         }
+
+        await loadScript();
 
         if ((window as any).PlaygroundSDK) {
           const realSdk = new (window as any).PlaygroundSDK();

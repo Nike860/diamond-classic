@@ -13,7 +13,7 @@ export {
   type AudioBoundaries,
   type BackgroundMusicProps,
   type SeamlessLoopResult,
-} from './BackgroundMusic';
+} from './utils/BackgroundMusic';
 export {
   MenuOverlay,
   Overlay,
@@ -43,7 +43,7 @@ export {
   type PointerState,
   type Position,
   type SpriteConfig,
-} from './helper';
+} from './utils/helper';
 export {
   getPlaygroundBootState,
   getPlaygroundLocale,
@@ -65,4 +65,4 @@ export {
   type SelectConfigEntry,
   type UsePlaygroundResumeOptions,
   type Vector2ConfigEntry,
-} from './usePlayground';
+} from './utils/usePlayground';
