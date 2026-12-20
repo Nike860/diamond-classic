@@ -36,15 +36,10 @@ import {
   getPlayerSalaryForOffset,
   getTeamPayroll,
   getTeamPayrollForOffset,
-  getTeamStaffAnnualPayroll,
   projectBallparkAttendance,
   round1,
 } from '../franchiseEngine';
-import {
-  getExpiredUserStaff,
-  getScoutedPlayerView,
-  getVacantUserStaff,
-} from '../staffEngine';
+import {getScoutedPlayerView} from '../staffEngine';
 import {BallparkMiniature} from './BallparkMiniature';
 import {SquareClubBadge} from './ClubBadges';
 import {FanSentimentIconBadge} from './FanSentimentBadge';
@@ -54,7 +49,11 @@ import {
   meterColor,
 } from './franchiseViewHelpers';
 import {PlayerPortrait} from './PlayerPortrait';
-import {HeadScoutBanner, StaffPanel} from './StaffPanel';
+import {
+  HeadScoutBanner,
+  StaffPanel,
+  type StaffUpgradeFeedback,
+} from './StaffPanel';
 
 // ============================================================================
 // SHARED METER & BADGE HELPERS (DARK SLATE)
@@ -670,26 +669,26 @@ export function FrontOfficeView({
   onOpenNegotiation,
   onHireStaff,
   onUpgradeStaff,
+  onRefreshStaffMarket,
   onOpenStaffProfile,
-  onOpenStaffNegotiation,
-  onOpenStaffContractsModal,
   onInspectRoster,
   onOpenPlayerCard,
+  lastUpgradeFeedback,
 }: {
   season: SeasonState;
   section?: FrontOfficeSection;
   onOpenNegotiation: (playerId: string, isFreeAgent: boolean) => void;
-  onHireStaff: (candidateId: string) => void;
+  onHireStaff: (role: StaffRole, candidateId: string) => void;
   onUpgradeStaff: (role: StaffRole) => void;
+  onRefreshStaffMarket: (role: StaffRole) => void;
   onOpenStaffProfile: (
     member: StaffMember,
     teamId?: string,
     isMarketCandidate?: boolean,
   ) => void;
-  onOpenStaffNegotiation: (role: StaffRole) => void;
-  onOpenStaffContractsModal?: () => void;
   onInspectRoster: (teamId: string) => void;
   onOpenPlayerCard?: (player: Player, teamId?: string) => void;
+  lastUpgradeFeedback?: StaffUpgradeFeedback | null;
 }) {
   const [faRoleFilter, setFaRoleFilter] = useState<
     'ALL' | 'HITTERS' | 'PITCHERS'
@@ -703,16 +702,6 @@ export function FrontOfficeView({
   const pulse = season.pulse;
 
   const teamPayroll = useMemo(() => (team ? getTeamPayroll(team) : 0), [team]);
-  const staffPayroll = useMemo(
-    () => (team ? getTeamStaffAnnualPayroll(team) : 0),
-    [team],
-  );
-  const staffAlertCount = useMemo(
-    () =>
-      getExpiredUserStaff(season).length + getVacantUserStaff(season).length,
-    [season],
-  );
-  void staffAlertCount;
 
   const freeAgentsWithDemands = useMemo(() => {
     if (!team || !pulse) return [];
@@ -777,9 +766,9 @@ export function FrontOfficeView({
         season={season}
         onHireStaff={onHireStaff}
         onUpgradeStaff={onUpgradeStaff}
+        onRefreshStaffMarket={onRefreshStaffMarket}
         onOpenStaffProfile={onOpenStaffProfile}
-        onOpenStaffNegotiation={onOpenStaffNegotiation}
-        onOpenStaffContractsModal={onOpenStaffContractsModal}
+        lastUpgradeFeedback={lastUpgradeFeedback}
       />
     );
   }
@@ -1116,8 +1105,7 @@ export function FrontOfficeView({
             {formatCreditsM(team.finances.cashReserve)}
           </div>
           <div className="text-[11px] font-mono leading-snug text-[#8BA0B5] tabular-nums">
-            Staff Payroll {formatCreditsM(staffPayroll)}/yr · Upgrades &amp;
-            Buyouts
+            Staff upgrades use TP
           </div>
         </div>
 
@@ -2344,7 +2332,7 @@ export function BallparkView({
                 positive: true,
               },
               {
-                label: 'Prorated Player & Staff Payroll',
+                label: 'Prorated Player Payroll',
                 val: -team.finances.payrollExpense,
                 positive: false,
               },

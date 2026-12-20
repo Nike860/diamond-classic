@@ -15,10 +15,10 @@ import {
   RIGHT_BACKSTOP_TANGENT_PT,
   RIGHT_FOUL_CORNER_PT,
   RIGHT_FOUL_POLE_PT,
+  STADIUM_VIEWBOX_FULL_MIN_X,
+  STADIUM_VIEWBOX_FULL_WIDTH,
   STADIUM_VIEWBOX_HEIGHT,
-  STADIUM_VIEWBOX_MIN_X,
   STADIUM_VIEWBOX_MIN_Y,
-  STADIUM_VIEWBOX_WIDTH,
 } from '../utils/ballparkFieldGeometry';
 
 // ============================================================================
@@ -1705,11 +1705,11 @@ export function GameDayStadiumLayer({
       data-seat-capacity={spectators.totalSeats}
       data-attendance-pct={clampedAttendancePct}
       data-crowd-tier={spectators.tier}>
-      {/* 1. Deep Obsidian-Slate Exterior Backdrop */}
+      {/* 1. Deep Obsidian-Slate Exterior Backdrop (covers full uncropped [-40, 500] range) */}
       <rect
-        x={STADIUM_VIEWBOX_MIN_X}
+        x={STADIUM_VIEWBOX_FULL_MIN_X}
         y={STADIUM_VIEWBOX_MIN_Y}
-        width={STADIUM_VIEWBOX_WIDTH}
+        width={STADIUM_VIEWBOX_FULL_WIDTH}
         height={STADIUM_VIEWBOX_HEIGHT}
         fill={PALETTE.exteriorBg}
       />

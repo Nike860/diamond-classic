@@ -1,7 +1,7 @@
 import {
   Activity,
-  Clock,
   Heart,
+  RefreshCw,
   Shield,
   Sparkles,
   Zap,
@@ -9,17 +9,19 @@ import {
 import React, {useMemo, useState} from 'react';
 import type {SeasonState, StaffMember, StaffRole} from '../baseballTypes';
 import {resolveTeamPalette, THEME} from '../constants';
-import {formatCreditsM} from '../franchiseEngine';
 import {
   computeScoutingSpread,
-  getExpiredUserStaff,
-  getStaffBuyoutCostM,
-  getStaffByRole,
   getStaffLetterGrade,
-  getTeamStaffPayroll,
+  getStaffLevel,
+  getStaffTrainingSpec,
   getVacantUserStaff,
   STAFF_ROLE_LIST,
 } from '../staffEngine';
+import {
+  getDailyTasksView,
+  hireCostTP,
+  refreshCostTP,
+} from '../trainingPointsEngine';
 import {gameAudio} from '../utils/helper';
 import {SquareClubBadge} from './ClubBadges';
 import {PlayerPortrait} from './PlayerPortrait';
@@ -31,6 +33,61 @@ import {
 // ============================================================================
 // COLOR-CODED STAFF GRADE TIER HELPERS (DARK SLATE)
 // ============================================================================
+
+export interface StaffUpgradeFeedback {
+  role: StaffRole;
+  memberId?: string;
+  text: string;
+  timestamp: number;
+}
+
+export function StaffLevelBadge({
+  level,
+  compact = false,
+  testId,
+}: {
+  level: number;
+  compact?: boolean;
+  testId?: string;
+}) {
+  const safeLevel = Math.max(1, Math.min(5, Math.round(level)));
+  const isMax = safeLevel >= 5;
+  const activeColor = isMax ? THEME.emerald : THEME.gold;
+  return (
+    <span
+      data-testid={testId}
+      className={`inline-flex items-center gap-1 rounded border font-mono font-bold tabular-nums leading-tight shrink-0 whitespace-nowrap ${
+        compact
+          ? 'px-1.5 py-[1px] text-[9.5px] sm:text-[10px]'
+          : 'px-2 py-0.5 text-[10.5px]'
+      }`}
+      style={{
+        backgroundColor: isMax ? THEME.emeraldSoft : THEME.goldSoft,
+        borderColor: isMax ? THEME.emeraldBorder : THEME.goldBorder,
+        color: activeColor,
+      }}>
+      <span>Lv {safeLevel}/5</span>
+      <span
+        aria-hidden="true"
+        className="inline-flex items-center gap-[2.5px]">
+        {[1, 2, 3, 4, 5].map((pip) => (
+          <span
+            key={pip}
+            className={
+              compact
+                ? 'w-[5px] h-[5px] rounded-full'
+                : 'w-[6px] h-[6px] rounded-full'
+            }
+            style={{
+              backgroundColor:
+                pip <= safeLevel ? activeColor : 'rgba(139, 160, 181, 0.25)',
+            }}
+          />
+        ))}
+      </span>
+    </span>
+  );
+}
 
 export function staffGradeTier(grade: number): {
   label: string;
@@ -149,27 +206,27 @@ export function HeadScoutBanner({
 }
 
 // ============================================================================
-// COACHING & FRONT OFFICE STAFF MANAGEMENT PANEL (DARK SLATE)
+// COACHING & FRONT OFFICE STAFF MANAGEMENT PANEL (TP 5-LEVEL SYSTEM)
 // ============================================================================
 
 export function StaffPanel({
   season,
   onHireStaff,
   onUpgradeStaff,
+  onRefreshStaffMarket,
   onOpenStaffProfile,
-  onOpenStaffNegotiation,
-  onOpenStaffContractsModal,
+  lastUpgradeFeedback,
 }: {
   season: SeasonState;
-  onHireStaff: (candidateId: string) => void;
+  onHireStaff: (role: StaffRole, candidateId: string) => void;
   onUpgradeStaff: (role: StaffRole) => void;
+  onRefreshStaffMarket: (role: StaffRole) => void;
   onOpenStaffProfile: (
     member: StaffMember,
     teamId?: string,
     isMarketCandidate?: boolean,
   ) => void;
-  onOpenStaffNegotiation: (role: StaffRole) => void;
-  onOpenStaffContractsModal?: () => void;
+  lastUpgradeFeedback?: StaffUpgradeFeedback | null;
 }) {
   const [inspectedTeamId, setInspectedTeamId] = useState<string>(
     () => season.userTeamId,
@@ -177,21 +234,16 @@ export function StaffPanel({
   const [marketRoleFilter, setMarketRoleFilter] = useState<StaffRole | 'ALL'>(
     'ALL',
   );
-  const [marketSort, setMarketSort] = useState<'GRADE' | 'SALARY'>('GRADE');
+  const [marketSort, setMarketSort] = useState<'GRADE' | 'COST_TP'>('GRADE');
   const [hiringPickerRole, setHiringPickerRole] = useState<StaffRole | null>(
     null,
   );
   void onUpgradeStaff;
-  void onOpenStaffNegotiation;
 
   const userTeam = season.teams[season.userTeamId];
   const viewedTeam = season.teams[inspectedTeamId] ?? userTeam;
   const isViewingOwnClub = viewedTeam?.id === season.userTeamId;
 
-  const expiredUserStaff = useMemo(
-    () => getExpiredUserStaff(season),
-    [season],
-  );
   const vacantUserStaff = useMemo(() => getVacantUserStaff(season), [season]);
 
   const filteredCandidates = useMemo(() => {
@@ -199,18 +251,18 @@ export function StaffPanel({
       (c) => marketRoleFilter === 'ALL' || c.role === marketRoleFilter,
     );
     return [...list].sort((a, b) => {
-      if (marketSort === 'SALARY') {
-        return a.salary - b.salary || b.grade - a.grade;
+      const aCost = hireCostTP(a.grade, getStaffLevel(a));
+      const bCost = hireCostTP(b.grade, getStaffLevel(b));
+      if (marketSort === 'COST_TP') {
+        return aCost - bCost || b.grade - a.grade;
       }
-      return b.grade - a.grade || a.salary - b.salary;
+      return b.grade - a.grade || aCost - bCost;
     });
   }, [season.staffMarket, marketRoleFilter, marketSort]);
 
   if (!userTeam || !viewedTeam || !viewedTeam.staff) return null;
 
   const viewedTeamPalette = resolveTeamPalette(viewedTeam);
-  const viewedStaffPayroll = getTeamStaffPayroll(viewedTeam);
-  const userCash = userTeam.finances.cashReserve;
   const avgStaffGrade = Math.round(
     (viewedTeam.staff.manager.grade +
       viewedTeam.staff.hittingCoach.grade +
@@ -221,37 +273,45 @@ export function StaffPanel({
   );
 
   const avgGradeTier = staffGradeTier(avgStaffGrade);
+  const tpView = getDailyTasksView(season);
+  const tpBalance = tpView.balance;
+  const nextRefreshCost = refreshCostTP(tpView.refreshesThisSeason);
+  const refreshDeficit = Math.max(0, nextRefreshCost - tpBalance);
+  const canAffordRefresh = tpBalance >= nextRefreshCost;
+  const canRefreshSelectedRole =
+    isViewingOwnClub && marketRoleFilter !== 'ALL' && canAffordRefresh;
 
   return (
     <div className="space-y-2.5 sm:space-y-3">
-      {isViewingOwnClub &&
-        (expiredUserStaff.length > 0 || vacantUserStaff.length > 0) &&
-        onOpenStaffContractsModal && (
-          <div
-            className="rounded-xl border px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm"
-            style={{
-              backgroundColor: THEME.crimsonSoft,
-              borderColor: THEME.crimsonBorder,
-            }}>
-            <div className="flex items-center gap-1.5 min-w-0">
-              <Clock size={14} color={THEME.crimson} className="shrink-0" />
-              <span
-                className="text-[11px] sm:text-xs font-bold leading-snug"
-                style={{color: THEME.crimson}}>
-                {expiredUserStaff.length > 0
-                  ? `${expiredUserStaff.length} Staff ${expiredUserStaff.length === 1 ? 'Contract Expired' : 'Contracts Expired'} — Negotiate or let walk`
-                  : `${vacantUserStaff.length} Vacant Staff ${vacantUserStaff.length === 1 ? 'Position' : 'Positions'} — Hire from Market (0.0M CR buyout)`}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenStaffContractsModal}
-              className="px-2.5 py-1 min-h-[32px] rounded-lg font-bold text-[11px] text-white shrink-0"
-              style={{backgroundColor: '#DC2626'}}>
-              Review Contracts →
-            </button>
-          </div>
-        )}
+      {isViewingOwnClub && vacantUserStaff.length > 0 && (
+        <div
+          className="rounded-xl border px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm"
+          style={{
+            backgroundColor: THEME.goldSoft,
+            borderColor: THEME.goldBorder,
+          }}>
+          <span
+            className="text-[11px] sm:text-xs font-bold leading-snug"
+            style={{color: THEME.gold}}>
+            {vacantUserStaff.length} Vacant Staff{' '}
+            {vacantUserStaff.length === 1 ? 'Position' : 'Positions'} — Hire
+            from Market with Training Points (TP)
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const firstRole = vacantUserStaff[0]?.role;
+              if (firstRole) {
+                setMarketRoleFilter(firstRole);
+                setHiringPickerRole(firstRole);
+              }
+            }}
+            className="px-2.5 py-1 min-h-[32px] rounded-lg font-bold text-[11px] shrink-0"
+            style={{backgroundColor: THEME.gold, color: '#0A1118'}}>
+            Hire Candidate →
+          </button>
+        </div>
+      )}
 
       {/* Tight Top Staff Summary Header & Team Switcher Bar */}
       <div
@@ -261,8 +321,8 @@ export function StaffPanel({
           backgroundColor: THEME.cardBg,
           borderColor: THEME.borderHairline,
         }}>
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-[140px] flex-1">
             <SquareClubBadge team={viewedTeam} size="sm" />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -292,6 +352,17 @@ export function StaffPanel({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              data-testid="staff-panel-tp-chip"
+              className="px-2 py-1 rounded-lg border font-mono text-[10px] sm:text-[11px] font-bold tabular-nums whitespace-nowrap shrink-0"
+              style={{
+                backgroundColor: THEME.goldSoft,
+                borderColor: THEME.goldBorder,
+                color: THEME.gold,
+              }}>
+              TP {tpBalance}
+            </span>
+
             <select
               aria-label="Inspect Club Staff"
               value={viewedTeam.id}
@@ -371,12 +442,12 @@ export function StaffPanel({
             <div
               className="text-[9px] font-mono font-bold uppercase tracking-wider truncate leading-tight"
               style={{color: THEME.inkMuted}}>
-              Staff Payroll
+              Training Points
             </div>
             <div
               className="text-xs sm:text-sm font-mono font-bold tabular-nums leading-tight truncate mt-0.5"
-              style={{color: THEME.inkPrimary}}>
-              {formatCreditsM(viewedStaffPayroll)}/yr
+              style={{color: THEME.gold}}>
+              {tpBalance} TP
             </div>
           </div>
 
@@ -389,17 +460,14 @@ export function StaffPanel({
             <div
               className="text-[9px] font-mono font-bold uppercase tracking-wider truncate leading-tight"
               style={{color: THEME.inkMuted}}>
-              Operating Cash
+              Market Refresh
             </div>
             <div
               className="text-xs sm:text-sm font-mono font-bold tabular-nums leading-tight truncate mt-0.5"
               style={{
-                color:
-                  viewedTeam.finances.cashReserve < 5
-                    ? THEME.crimson
-                    : THEME.emerald,
+                color: tpBalance >= nextRefreshCost ? THEME.emerald : THEME.inkSecondary,
               }}>
-              {formatCreditsM(viewedTeam.finances.cashReserve)}
+              {nextRefreshCost} TP
             </div>
           </div>
         </div>
@@ -425,9 +493,22 @@ export function StaffPanel({
           <span
             className="text-[10px] font-mono"
             style={{color: THEME.inkMuted}}>
-            Tap any row for full profile
+            Tap any row to train (Lv 1–5)
           </span>
         </div>
+
+        {isViewingOwnClub && lastUpgradeFeedback && (
+          <div
+            data-testid="staff-panel-upgrade-result"
+            className="px-3 sm:px-4 py-2 border-b text-xs font-mono font-bold tabular-nums flex items-center justify-between gap-2"
+            style={{
+              backgroundColor: THEME.emeraldSoft,
+              borderColor: THEME.emeraldBorder,
+              color: THEME.emerald,
+            }}>
+            <span className="truncate">{lastUpgradeFeedback.text}</span>
+          </div>
+        )}
 
         <div
           className="divide-y divide-[#223142]"
@@ -497,14 +578,18 @@ export function StaffPanel({
               );
             }
 
+            const level = getStaffLevel(member);
+            const tier = staffGradeTier(member.grade);
+            const spec = getStaffTrainingSpec(member);
+
             return (
               <button
                 key={meta.role}
                 type="button"
                 data-testid={`staff-card-${meta.role.toLowerCase()}`}
                 onClick={() => onOpenStaffProfile(member, viewedTeam.id, false)}
-                className="group/row w-full px-3 sm:px-4 py-2.5 min-h-[60px] flex items-center justify-between gap-3 text-left transition-colors bg-[#121C27] hover:bg-[#182534] active:bg-[#1C2C3D] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#38BDF8]">
-                <div className="flex items-center gap-3 min-w-0 flex-1">
+                className="group/row w-full px-3 sm:px-4 py-2.5 min-h-[60px] flex items-center justify-between gap-2.5 text-left transition-colors bg-[#121C27] hover:bg-[#182534] active:bg-[#1C2C3D] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#38BDF8]">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                   <PlayerPortrait
                     id={member.id}
                     name={member.name}
@@ -526,9 +611,9 @@ export function StaffPanel({
                       style={{color: THEME.inkPrimary}}>
                       {member.name}
                     </div>
-                    <div className="mt-0.5">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1">
                       <span
-                        className="inline-block px-1.5 py-[1px] rounded border text-[10px] font-mono font-bold uppercase tracking-wider leading-tight"
+                        className="inline-block px-1.5 py-[1px] rounded border text-[9.5px] sm:text-[10px] font-mono font-bold uppercase tracking-wider leading-tight"
                         style={{
                           backgroundColor: THEME.surfaceRecessed,
                           borderColor: THEME.borderHairline,
@@ -536,23 +621,59 @@ export function StaffPanel({
                         }}>
                         {roleTitle}
                       </span>
+                      <span
+                        className="inline-block px-1.5 py-[1px] rounded border text-[9.5px] sm:text-[10px] font-mono font-extrabold tabular-nums leading-tight"
+                        style={{
+                          backgroundColor: tier.bg,
+                          borderColor: tier.border,
+                          color: tier.text,
+                        }}>
+                        {getStaffLetterGrade(member.grade)} · {member.grade}
+                      </span>
+                      <StaffLevelBadge level={level} compact />
                     </div>
                   </div>
                 </div>
 
-                <span
-                  aria-hidden="true"
-                  className="text-lg font-mono leading-none shrink-0 transition-transform group-hover/row:translate-x-0.5"
-                  style={{color: THEME.inkMuted}}>
-                  ›
-                </span>
+                <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                  {isViewingOwnClub && (
+                    <span
+                      data-testid={`staff-upgrade-cost-${meta.role.toLowerCase()}`}
+                      className="inline-block px-1.5 sm:px-2 py-0.5 rounded border text-[9.5px] sm:text-[10px] font-mono font-bold tabular-nums whitespace-nowrap"
+                      style={{
+                        backgroundColor: !spec.canUpgrade
+                          ? THEME.emeraldSoft
+                          : tpBalance >= spec.costTP
+                            ? THEME.goldSoft
+                            : THEME.surfaceRecessed,
+                        borderColor: !spec.canUpgrade
+                          ? THEME.emeraldBorder
+                          : tpBalance >= spec.costTP
+                            ? THEME.goldBorder
+                            : THEME.borderHairline,
+                        color: !spec.canUpgrade
+                          ? THEME.emerald
+                          : tpBalance >= spec.costTP
+                            ? THEME.gold
+                            : THEME.inkMuted,
+                      }}>
+                      {spec.canUpgrade ? `${spec.costTP} TP` : 'Max Level'}
+                    </span>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className="text-lg font-mono leading-none shrink-0 transition-transform group-hover/row:translate-x-0.5"
+                    style={{color: THEME.inkMuted}}>
+                    ›
+                  </span>
+                </div>
               </button>
             );
           })}
         </div>
       </section>
 
-      {/* Staff Market / Hire & Replace Section */}
+      {/* Staff Market / Hire & Replace Section (TP-Based) */}
       <section
         className="rounded-2xl border overflow-hidden shadow-lg"
         style={{
@@ -573,22 +694,17 @@ export function StaffPanel({
                 STAFF MARKET — HIRE &amp; REPLACE
               </h4>
               <p className="text-xs" style={{color: THEME.inkSecondary}}>
-                Buyouts for displaced staff are paid from Operating Cash Reserve
-                (Available:{' '}
-                <strong
-                  className="font-mono"
-                  style={{
-                    color: userCash < 4 ? THEME.crimson : THEME.emerald,
-                  }}>
-                  {formatCreditsM(userCash)}
+                Hire candidates using Training Points (Available:{' '}
+                <strong className="font-mono" style={{color: THEME.gold}}>
+                  {tpBalance} TP
                 </strong>
-                ). Tap any candidate card to inspect full bio, stats &amp;
-                contract terms.
+                ). Replaced coaches return to the market with their level
+                intact. Tap any card to inspect modifiers &amp; stats.
               </p>
             </div>
 
-            <div className="grid grid-cols-2 sm:flex sm:items-center sm:flex-nowrap gap-2 sm:gap-3 w-full lg:w-auto lg:shrink-0 min-w-0">
-              <div className="flex items-center gap-1.5 min-w-0 sm:shrink-0">
+            <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto lg:shrink-0 min-w-0">
+              <div className="flex items-center gap-1.5 flex-1 sm:flex-none min-w-[120px]">
                 <label
                   htmlFor="staff-market-role-filter"
                   className="text-[11px] font-mono uppercase tracking-wider shrink-0"
@@ -613,7 +729,7 @@ export function StaffPanel({
                 </select>
               </div>
 
-              <div className="flex items-center gap-1.5 min-w-0 sm:shrink-0">
+              <div className="flex items-center gap-1.5 flex-1 sm:flex-none min-w-[116px]">
                 <label
                   htmlFor="staff-market-sort-select"
                   className="text-[11px] font-mono uppercase tracking-wider shrink-0"
@@ -626,15 +742,95 @@ export function StaffPanel({
                   data-testid="staff-market-sort-select"
                   value={marketSort}
                   onChange={(e) =>
-                    setMarketSort(e.target.value as 'GRADE' | 'SALARY')
+                    setMarketSort(e.target.value as 'GRADE' | 'COST_TP')
                   }
                   className="bg-[#16222F] border border-[#223142] text-[#F3F7FB] rounded-lg px-2.5 py-1.5 text-xs font-semibold min-h-[38px] w-full sm:w-auto min-w-0 focus:outline-none focus:border-[var(--team-accent)] cursor-pointer">
                   <option value="GRADE">Top Grade</option>
-                  <option value="SALARY">Lowest CR</option>
+                  <option value="COST_TP">Lowest TP</option>
                 </select>
               </div>
+
+              {marketRoleFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  disabled={!canRefreshSelectedRole}
+                  data-testid="staff-market-refresh-btn"
+                  title={
+                    !isViewingOwnClub
+                      ? 'Switch to My Staff to refresh candidates'
+                      : !canAffordRefresh
+                        ? `Need ${refreshDeficit} more TP to refresh (have ${tpBalance} TP)`
+                        : `Refresh ${staffRoleUpperTitle(marketRoleFilter)} candidates for ${nextRefreshCost} TP`
+                  }
+                  onClick={() => {
+                    if (!canRefreshSelectedRole) return;
+                    onRefreshStaffMarket(marketRoleFilter);
+                  }}
+                  className="w-full sm:w-auto max-w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[38px] rounded-lg border font-mono text-xs font-bold text-center leading-snug transition-opacity disabled:opacity-45 disabled:cursor-not-allowed"
+                  style={{
+                    backgroundColor: canRefreshSelectedRole
+                      ? THEME.goldSoft
+                      : THEME.surfaceRecessed,
+                    borderColor: canRefreshSelectedRole
+                      ? THEME.goldBorder
+                      : THEME.borderHairline,
+                    color: canRefreshSelectedRole ? THEME.gold : THEME.inkMuted,
+                  }}>
+                  <RefreshCw size={12} className="shrink-0" />
+                  <span>
+                    {canAffordRefresh || !isViewingOwnClub
+                      ? `Refresh candidates (${nextRefreshCost} TP)`
+                      : `Refresh candidates (${nextRefreshCost} TP) · Need ${refreshDeficit} more TP`}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
+
+          {marketRoleFilter === 'ALL' && isViewingOwnClub && (
+            <div
+              data-testid="staff-market-per-role-refresh"
+              className="mt-2.5 pt-2.5 border-t flex flex-wrap items-center gap-1.5"
+              style={{borderColor: THEME.borderHairline}}>
+              <span
+                className="text-[10px] font-mono font-bold uppercase tracking-wider mr-1 shrink-0"
+                style={{color: THEME.inkMuted}}>
+                Per-Role Refresh:
+              </span>
+              {STAFF_ROLE_LIST.map((meta) => (
+                <button
+                  key={meta.role}
+                  type="button"
+                  disabled={!canAffordRefresh}
+                  data-testid={`staff-market-refresh-${meta.role.toLowerCase()}`}
+                  title={
+                    canAffordRefresh
+                      ? `Refresh ${meta.title} candidates for ${nextRefreshCost} TP`
+                      : `Need ${refreshDeficit} more TP (have ${tpBalance} TP)`
+                  }
+                  onClick={() => {
+                    if (!canAffordRefresh) return;
+                    onRefreshStaffMarket(meta.role);
+                  }}
+                  className="max-w-full inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] rounded-lg border font-mono text-[10.5px] font-bold text-left leading-snug transition-opacity disabled:opacity-45 disabled:cursor-not-allowed"
+                  style={{
+                    backgroundColor: canAffordRefresh
+                      ? THEME.goldSoft
+                      : THEME.surfaceRecessed,
+                    borderColor: canAffordRefresh
+                      ? THEME.goldBorder
+                      : THEME.borderHairline,
+                    color: canAffordRefresh ? THEME.gold : THEME.inkMuted,
+                  }}>
+                  <RefreshCw size={10} className="shrink-0" />
+                  <span>
+                    {meta.shortTitle}: Refresh candidates ({nextRefreshCost} TP)
+                    {!canAffordRefresh ? ` · Need ${refreshDeficit} more TP` : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div
@@ -652,14 +848,14 @@ export function StaffPanel({
             </div>
           ) : (
             filteredCandidates.map((cand) => {
-              const current = getStaffByRole(userTeam.staff, cand.role);
-              const buyout = current ? getStaffBuyoutCostM(current) : 0;
-              const canAfford = userCash >= buyout;
+              const candLevel = getStaffLevel(cand);
+              const costTP = hireCostTP(cand.grade, candLevel);
+              const canAfford = tpBalance >= costTP;
+              const tpDeficit = Math.max(0, costTP - tpBalance);
               const canHireNow = isViewingOwnClub && canAfford;
               const tier = staffGradeTier(cand.grade);
               const letterGrade = getStaffLetterGrade(cand.grade);
               const roleTitle = staffRoleUpperTitle(cand.role);
-              const costLabel = formatCreditsM(cand.salary);
 
               return (
                 <div
@@ -667,7 +863,7 @@ export function StaffPanel({
                   role="button"
                   tabIndex={0}
                   data-testid={`staff-market-card-${cand.id}`}
-                  aria-label={`Inspect ${cand.name}, ${roleTitle}, Age ${cand.age}, Grade ${letterGrade} ${cand.grade} out of 100`}
+                  aria-label={`Inspect ${cand.name}, ${roleTitle}, Age ${cand.age}, Grade ${letterGrade} ${cand.grade} out of 100, Level ${candLevel}`}
                   onClick={() => onOpenStaffProfile(cand, undefined, true)}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return;
@@ -680,7 +876,7 @@ export function StaffPanel({
                   style={{
                     borderColor: THEME.borderHairline,
                   }}>
-                  {/* Tier 1: Top Section — Portrait + Name/Role (Line 1) + AGE/Grade (Line 2) */}
+                  {/* Tier 1: Top Section — Portrait + Name/Role (Line 1) + AGE/Grade/Level (Line 2) */}
                   <div className="flex items-center gap-2.5 min-w-0">
                     <PlayerPortrait
                       id={cand.id}
@@ -711,15 +907,15 @@ export function StaffPanel({
                         </span>
                       </div>
 
-                      {/* Line 2: AGE [X] + Overall Grade / Rating Pill */}
-                      <div className="flex items-center gap-2 min-w-0">
+                      {/* Line 2: AGE [X] + Grade + Level Pill */}
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span
                           className="text-[11px] font-mono font-semibold uppercase tracking-wide tabular-nums shrink-0"
                           style={{color: THEME.inkSecondary}}>
                           AGE {cand.age}
                         </span>
                         <span
-                          className="inline-flex items-center px-1.5 py-[1px] rounded border text-[10.5px] font-mono font-extrabold tabular-nums leading-tight shrink-0"
+                          className="inline-flex items-center px-1.5 py-[1px] rounded border text-[10px] font-mono font-extrabold tabular-nums leading-tight shrink-0"
                           style={{
                             backgroundColor: tier.bg,
                             color: tier.text,
@@ -727,50 +923,64 @@ export function StaffPanel({
                           }}>
                           {letterGrade} · {cand.grade}/100
                         </span>
+                        <StaffLevelBadge level={candLevel} compact />
                       </div>
                     </div>
                   </div>
 
-                  {/* Tier 2: Full-Width HIRE Action Button (stopPropagation prevents opening full-screen bio) */}
-                  <button
-                    type="button"
-                    disabled={!canHireNow}
-                    data-testid={`hire-staff-${cand.role.toLowerCase()}`}
-                    title={
-                      !isViewingOwnClub
-                        ? 'Switch to My Staff to hire candidates for your club'
-                        : !canAfford
-                          ? `Insufficient Operating Cash for ${formatCreditsM(buyout)} buyout (Available: ${formatCreditsM(userCash)})`
-                          : `Hire ${cand.name} (${costLabel}/yr${buyout > 0 ? ` · ${formatCreditsM(buyout)} buyout` : ''})`
-                    }
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (!canHireNow) return;
-                      onHireStaff(cand.id);
-                    }}
-                    className="w-full min-h-[40px] px-3 py-2 rounded-lg font-mono font-extrabold text-xs uppercase tracking-wider tabular-nums transition-all active:scale-[0.99] disabled:cursor-not-allowed"
-                    style={
-                      canHireNow
-                        ? {
-                            backgroundColor: THEME.emerald,
-                            color: '#0A1118',
-                          }
-                        : !isViewingOwnClub
+                  {/* Tier 2: TP Hire Cost vs Balance + Full-Width HIRE Action Button */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
+                      <span style={{color: canAfford ? THEME.gold : THEME.crimson}}>
+                        Hire: <strong>{costTP} TP</strong>
+                      </span>
+                      <span style={{color: THEME.inkSecondary}}>
+                        You have <strong>{tpBalance} TP</strong>
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!canHireNow}
+                      data-testid={`hire-staff-${cand.role.toLowerCase()}`}
+                      title={
+                        !isViewingOwnClub
+                          ? 'Switch to My Staff to hire candidates for your club'
+                          : !canAfford
+                            ? `Need ${tpDeficit} more TP (have ${tpBalance} TP)`
+                            : `Hire ${cand.name} for ${costTP} TP`
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!canHireNow) return;
+                        onHireStaff(cand.role, cand.id);
+                      }}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg font-mono font-extrabold text-xs uppercase tracking-wider tabular-nums transition-all active:scale-[0.99] disabled:cursor-not-allowed"
+                      style={
+                        canHireNow
                           ? {
-                              backgroundColor: THEME.surfaceRecessed,
-                              color: THEME.inkMuted,
-                              border: `1px solid ${THEME.borderHairline}`,
-                              opacity: 0.6,
+                              backgroundColor: THEME.emerald,
+                              color: '#0A1118',
                             }
-                          : {
-                              backgroundColor: THEME.crimsonSoft,
-                              color: THEME.crimson,
-                              border: `1px solid ${THEME.crimsonBorder}`,
-                              opacity: 0.8,
-                            }
-                    }>
-                    HIRE · {costLabel}
-                  </button>
+                          : !isViewingOwnClub
+                            ? {
+                                backgroundColor: THEME.surfaceRecessed,
+                                color: THEME.inkMuted,
+                                border: `1px solid ${THEME.borderHairline}`,
+                                opacity: 0.6,
+                              }
+                            : {
+                                backgroundColor: THEME.crimsonSoft,
+                                color: THEME.crimson,
+                                border: `1px solid ${THEME.crimsonBorder}`,
+                                opacity: 0.85,
+                              }
+                      }>
+                      {canAfford
+                        ? `Hire: ${costTP} TP`
+                        : `Need ${tpDeficit} more TP`}
+                    </button>
+                  </div>
                 </div>
               );
             })
@@ -783,10 +993,11 @@ export function StaffPanel({
         <StaffCandidatePickerModal
           season={season}
           role={hiringPickerRole}
-          onHireCandidate={(candidateId) => {
-            onHireStaff(candidateId);
+          onHireCandidate={(role, candidateId) => {
+            onHireStaff(role, candidateId);
             setHiringPickerRole(null);
           }}
+          onRefreshMarket={onRefreshStaffMarket}
           onClose={() => setHiringPickerRole(null)}
         />
       )}

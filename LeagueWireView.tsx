@@ -11,6 +11,7 @@ import {formatDateReadable} from '../baseballEngine';
 import type {
   DilemmaDeltaPill,
   ExpiringContractsNotification,
+  GameMomentCategory,
   IncomingTradeOffer,
   InjuryReturnNotification,
   InsiderInterview,
@@ -631,6 +632,8 @@ function wireItemMatchesMyTeam(
   if (item.kind === 'GAME_MOMENT') {
     return (
       item.momentMeta?.teamId === uid ||
+      item.momentMeta?.secondaryTeamId === uid ||
+      Boolean(item.involvedTeamIds?.includes(uid)) ||
       (Boolean(uTeam?.code) && item.momentMeta?.opponentCode === uTeam?.code)
     );
   }
@@ -1102,7 +1105,6 @@ export function LeagueWireModal({
   onOpenMinors,
   onOpenField,
   onOpenStaff,
-  onOpenStaffReview,
   onOpenTrade,
   onOpenContracts,
   onOpenDraftRoom,
@@ -1140,7 +1142,6 @@ export function LeagueWireModal({
   onOpenMinors?: () => void;
   onOpenField?: () => void;
   onOpenStaff?: () => void;
-  onOpenStaffReview: () => void;
   onOpenTrade?: () => void;
   onOpenContracts?: () => void;
   onOpenDraftRoom: () => void;
@@ -1666,8 +1667,11 @@ export function LeagueWireModal({
 
   // High-signal League News wire items only (Power Rankings live in Inbox; AI call-ups/demotions & routine AI injuries suppressed)
   const wireNewsOnly = useMemo(
-    () => wireItems.filter((it) => isHighSignalNewsWireItem(it)),
-    [wireItems],
+    () =>
+      wireItems.filter((it) =>
+        isHighSignalNewsWireItem(it, season.userTeamId),
+      ),
+    [wireItems, season.userTeamId],
   );
 
   // Filtered News subsets: My Team (user-club highlights + interviews) & Trades & Awards
@@ -1780,9 +1784,6 @@ export function LeagueWireModal({
         break;
       case 'OPEN_STAFF':
         onOpenStaff?.();
-        break;
-      case 'OPEN_STAFF_REVIEW':
-        onOpenStaffReview();
         break;
       case 'OPEN_TRADE':
         onOpenTrade?.();
@@ -2302,32 +2303,83 @@ export function LeagueWireModal({
 
     if (item.kind === 'GAME_MOMENT' && item.momentMeta) {
       const meta = item.momentMeta;
-      const tone =
-        meta.category === 'MANAGER_EJECTION'
-          ? {
-              bg: THEME.crimsonSoft,
-              border: THEME.crimsonBorder,
-              color: THEME.crimson,
-            }
-          : meta.category === 'WALK_OFF' ||
-              meta.category === 'SLUGGER_NIGHT' ||
-              meta.category === 'MILESTONE'
-            ? {
-                bg: THEME.goldSoft,
-                border: THEME.goldBorder,
-                color: THEME.gold,
-              }
-            : meta.category === 'PITCHING_GEM'
-              ? {
-                  bg: THEME.emeraldSoft,
-                  border: THEME.emeraldBorder,
-                  color: THEME.emerald,
-                }
-              : {
-                  bg: THEME.infoBg,
-                  border: THEME.infoBorder,
-                  color: THEME.infoText,
-                };
+      const momentCategoryStyles: Record<
+        GameMomentCategory,
+        {bg: string; border: string; color: string; fallbackLabel: string}
+      > = {
+        MANAGER_EJECTION: {
+          bg: THEME.crimsonSoft,
+          border: THEME.crimsonBorder,
+          color: THEME.crimson,
+          fallbackLabel: 'EJECTION',
+        },
+        WALK_OFF: {
+          bg: THEME.goldSoft,
+          border: THEME.goldBorder,
+          color: THEME.gold,
+          fallbackLabel: 'WALK-OFF',
+        },
+        EXTRA_INNINGS: {
+          bg: THEME.infoBg,
+          border: THEME.infoBorder,
+          color: THEME.infoText,
+          fallbackLabel: 'EXTRA INNINGS',
+        },
+        PITCHING_GEM: {
+          bg: THEME.emeraldSoft,
+          border: THEME.emeraldBorder,
+          color: THEME.emerald,
+          fallbackLabel: 'PITCHING GEM',
+        },
+        SLUGGER_NIGHT: {
+          bg: THEME.goldSoft,
+          border: THEME.goldBorder,
+          color: THEME.gold,
+          fallbackLabel: 'SLUGGER NIGHT',
+        },
+        MILESTONE: {
+          bg: THEME.goldSoft,
+          border: THEME.goldBorder,
+          color: THEME.gold,
+          fallbackLabel: 'MILESTONE',
+        },
+        DIVISION_SHOWDOWN: {
+          bg: THEME.infoBg,
+          border: THEME.infoBorder,
+          color: THEME.infoText,
+          fallbackLabel: 'DIVISION SHOWDOWN',
+        },
+        REVENGE_GAME: {
+          bg: THEME.crimsonSoft,
+          border: THEME.crimsonBorder,
+          color: THEME.crimson,
+          fallbackLabel: 'REVENGE GAME',
+        },
+        SERIES_SWEEP: {
+          bg: THEME.emeraldSoft,
+          border: THEME.emeraldBorder,
+          color: THEME.emerald,
+          fallbackLabel: 'SERIES SWEEP',
+        },
+        PLAYOFF_REMATCH: {
+          bg: THEME.goldSoft,
+          border: THEME.goldBorder,
+          color: THEME.gold,
+          fallbackLabel: 'PLAYOFF REMATCH',
+        },
+        MILESTONE_WATCH: {
+          bg: THEME.goldSoft,
+          border: THEME.goldBorder,
+          color: THEME.gold,
+          fallbackLabel: 'MILESTONE WATCH',
+        },
+      };
+      const tone = momentCategoryStyles[meta.category] ?? {
+        bg: THEME.infoBg,
+        border: THEME.infoBorder,
+        color: THEME.infoText,
+        fallbackLabel: 'GAME MOMENT',
+      };
       return (
         <article
           key={item.id}
@@ -2346,7 +2398,7 @@ export function LeagueWireModal({
                   borderColor: tone.border,
                   color: tone.color,
                 }}>
-                {meta.badgeLabel}
+                {meta.badgeLabel || tone.fallbackLabel}
               </span>
               <button
                 type="button"

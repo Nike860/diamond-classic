@@ -80,10 +80,29 @@ import {
   type PortraitRecipe,
 } from '../utils/portraitEngine';
 import {
-  FanSentimentIconBadge,
-  PlayerSentimentAndMoralePanel,
-} from './FanSentimentBadge';
+  getFanSentimentTier,
+  getPlayerFanSentimentContextNote,
+  getPlayerMoraleContextNote,
+  getSafeFanSentiment,
+  getSafePlayerMorale,
+} from '../utils/fanSentiment';
+import {FanSentimentSvgIcon} from './FanSentimentBadge';
 import {HeadScoutBanner} from './StaffPanel';
+
+function almanacMoraleColor(val: number): string {
+  if (val >= 75) return THEME.emerald;
+  if (val >= 50) return '#38BDF8';
+  if (val >= 35) return THEME.gold;
+  return THEME.crimson;
+}
+
+function almanacMoraleLabel(val: number): string {
+  if (val >= 80) return 'Ecstatic';
+  if (val >= 65) return 'Happy';
+  if (val >= 45) return 'Steady';
+  if (val >= 30) return 'Unhappy';
+  return 'Furious';
+}
 
 const ACCOLADE_BADGE_STYLES: Record<
   AccoladeTone,
@@ -2521,33 +2540,24 @@ export function PlayerAlmanacModal({
         onClick={(e) => e.stopPropagation()}>
         {/* Non-Scrolling Sticky Header */}
         <div
-          className="px-3.5 sm:px-4 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
+          className="px-3 sm:px-4 py-2 sm:py-2.5 border-b flex items-start sm:items-center justify-between gap-2 shrink-0"
           style={{
             backgroundColor: THEME.headerBg,
             borderColor: THEME.borderHairline,
           }}>
-            <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex items-start sm:items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
               <span
-                className="w-2.5 h-7 rounded-sm shrink-0"
+                className="w-2 sm:w-2.5 h-7 rounded-sm shrink-0 mt-0.5 sm:mt-0"
                 style={{backgroundColor: teamPal?.badgeBg ?? primaryColor}}
               />
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 min-w-0">
-                  <h2
-                    className="text-lg sm:text-xl font-extrabold uppercase tracking-tight truncate leading-tight"
-                    style={{fontFamily: THEME.fontDisplay}}>
-                    {player.name}
-                  </h2>
-                  {!isDraftProspect && (
-                    <FanSentimentIconBadge
-                      player={player}
-                      size="sm"
-                      showPct
-                    />
-                  )}
-                </div>
+              <div className="min-w-0 flex-1">
+                <h2
+                  className="text-base sm:text-lg font-extrabold uppercase tracking-tight break-words leading-tight"
+                  style={{fontFamily: THEME.fontDisplay}}>
+                  {player.name}
+                </h2>
                 <p
-                  className="text-xs font-mono truncate"
+                  className="text-xs font-mono break-words leading-tight"
                   style={{color: THEME.inkSecondary}}>
                   {team
                     ? `${team.city} ${team.mascot} (${team.code})`
@@ -2570,15 +2580,16 @@ export function PlayerAlmanacModal({
                     onClose();
                     onComparePlayer(player, team?.id);
                   }}
+                  aria-label={`Compare ${player.name} side-by-side`}
                   title={`Compare ${player.name} side-by-side`}
-                  className="px-2.5 sm:px-3 min-h-[40px] rounded-xl border text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 transition-colors hover:opacity-95 shrink-0"
+                  className="min-h-[40px] min-w-[40px] sm:min-w-0 sm:px-3 rounded-xl border text-xs font-extrabold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors hover:opacity-95 shrink-0"
                   style={{
                     backgroundColor: THEME.infoBg,
                     borderColor: THEME.infoBorder,
                     color: THEME.infoText,
                   }}>
                   <span aria-hidden="true">⇄</span>
-                  <span>Compare</span>
+                  <span className="hidden sm:inline">Compare</span>
                 </button>
               )}
               <button
@@ -2596,11 +2607,11 @@ export function PlayerAlmanacModal({
             </div>
           </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto touch-auto p-3.5 sm:p-4 space-y-3.5">
+        <div className="flex-1 min-h-0 overflow-y-auto touch-auto p-2.5 sm:p-4 space-y-2">
             {/* Head Scout Banner */}
             {isDraftProspect && prospectView ? (
               <div
-                className="rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                className="rounded-xl border px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                 style={{
                   backgroundColor:
                     prospectView.status === 'interviewed'
@@ -2680,7 +2691,7 @@ export function PlayerAlmanacModal({
             {/* Active Injury Alert Banner */}
             {injured && player.injury && (
               <div
-                className="rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                className="rounded-xl border px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                 style={{
                   backgroundColor: THEME.crimsonSoft,
                   borderColor: THEME.crimsonBorder,
@@ -2696,27 +2707,29 @@ export function PlayerAlmanacModal({
               </div>
             )}
 
-            {/* Hero Profile Block */}
-            <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4">
-              <PlayerPortrait
-                id={player.id}
-                name={player.name}
-                ethnicity={player.ethnicity}
-                age={player.age}
-                position={player.position}
-                jerseyNumber={player.jerseyNumber}
-                portraitSeed={player.portraitSeed}
-                primaryColor={primaryColor}
-                secondaryColor={secondaryColor}
-                accentColor={teamPal?.accentColor}
-                teamMonogram={teamPal?.monogram}
-                size="xl"
-                showJerseyBadge
-                eager
-              />
+            {/* Hero Profile Block: Row at every width on top; ratings & contract go full-width below portrait on <sm and stay in right column on sm+ */}
+            <div className="grid grid-cols-[7rem_minmax(0,1fr)] sm:grid-cols-[8rem_minmax(0,1fr)] items-start gap-x-3 sm:gap-x-4 gap-y-2">
+              <div className="col-start-1 row-start-1 sm:row-span-3 w-28 sm:w-32 shrink-0">
+                <PlayerPortrait
+                  id={player.id}
+                  name={player.name}
+                  ethnicity={player.ethnicity}
+                  age={player.age}
+                  position={player.position}
+                  jerseyNumber={player.jerseyNumber}
+                  portraitSeed={player.portraitSeed}
+                  primaryColor={primaryColor}
+                  secondaryColor={secondaryColor}
+                  accentColor={teamPal?.accentColor}
+                  teamMonogram={teamPal?.monogram}
+                  size="xl"
+                  showJerseyBadge
+                  eager
+                />
+              </div>
 
-              <div className="flex-1 w-full space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+              <div className="col-start-2 row-start-1 flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 text-[11px] font-mono">
                   <span
                     className="px-2 py-0.5 rounded font-bold"
                     style={{
@@ -2877,11 +2890,13 @@ export function PlayerAlmanacModal({
                     </span>
                   )}
                 </div>
+              </div>
 
-                {/* Ratings Grid */}
+              {/* Ratings Table (Locked Scouting State preserved identically) */}
+              <div className="col-span-2 sm:col-span-1 sm:col-start-2 min-w-0">
                 {prospectView && !prospectView.isRevealed ? (
                   <div
-                    className="rounded-xl border p-3 space-y-1.5 text-xs"
+                    className="rounded-xl border p-2.5 sm:p-3 space-y-1 text-xs"
                     style={{
                       backgroundColor: THEME.surfaceRecessed,
                       borderColor: THEME.borderHairline,
@@ -2901,210 +2916,248 @@ export function PlayerAlmanacModal({
                         : `Queue ${player.name} for a ${prospectScoutDays}-day sequential Head Scout report${queueSummary && queueSummary.totalQueuedDays > 0 ? ` (+${queueSummary.totalQueuedDays}d currently ahead in queue)` : ''}, or conduct a paid 1-on-1 Interview (${interviewCostLabel}) for instant exact (±0) ratings and a Makeup report.`}
                     </p>
                   </div>
-                ) : (
-                  <div
-                    data-testid="player-card-ratings-grid"
-                    className={
-                      isPitcher
-                        ? 'grid grid-cols-3 sm:grid-cols-5 gap-1.5 text-center font-mono text-xs tabular-nums'
-                        : 'grid grid-cols-4 sm:grid-cols-7 gap-1.5 text-center font-mono text-xs tabular-nums'
-                    }>
-                    {(isPitcher
-                      ? [
-                          {
-                            label: 'VELO',
-                            val: prospectView
+                ) : (() => {
+                  const ratingCols = isPitcher
+                    ? [
+                        {
+                          label: 'VELO',
+                          val: prospectView
+                            ? (prospectView.velocity ?? 50)
+                            : scouted.velocity.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.velocity.spread,
+                          sub: `${velocityToMph(
+                            prospectView
                               ? (prospectView.velocity ?? 50)
                               : scouted.velocity.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.velocity.spread,
-                            sub: `${velocityToMph(
-                              prospectView
-                                ? (prospectView.velocity ?? 50)
-                                : scouted.velocity.displayed,
-                            )}`,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'CTRL',
-                            val: prospectView
-                              ? (prospectView.control ?? 50)
-                              : scouted.control.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.control.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'MOV',
-                            val: prospectView
-                              ? (prospectView.movement ?? 50)
-                              : scouted.movement.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.movement.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'STAM',
-                            val: prospectView
-                              ? (prospectView.stamina ?? player.stamina)
-                              : showPitcherFreshness
-                                ? pitcherStam
-                                : player.stamina,
-                            spread: 0,
-                            sub: undefined,
-                            isLiveStam: showPitcherFreshness && !prospectView,
-                          },
-                          {
-                            label: 'DEF',
-                            val: prospectView
-                              ? (prospectView.defense ?? 50)
-                              : scouted.defense.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.defense.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                        ]
-                      : [
-                          {
-                            label: 'CON',
-                            val: prospectView
-                              ? (prospectView.contact ?? 50)
-                              : scouted.contact.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.contact.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'PWR',
-                            val: prospectView
-                              ? (prospectView.power ?? 50)
-                              : scouted.power.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.power.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'SPD',
-                            val: prospectView
-                              ? (prospectView.speed ?? 50)
-                              : scouted.speed.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.speed.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'DEF',
-                            val: prospectView
-                              ? (prospectView.defense ?? 50)
-                              : scouted.defense.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.defense.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'VELO',
-                            val: prospectView
-                              ? (prospectView.velocity ?? 50)
-                              : scouted.velocity.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.velocity.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'CTRL',
-                            val: prospectView
-                              ? (prospectView.control ?? 50)
-                              : scouted.control.displayed,
-                            spread: prospectView
-                              ? prospectView.spread
-                              : scouted.control.spread,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                          {
-                            label: 'STAM',
-                            val: prospectView
-                              ? (prospectView.stamina ?? player.stamina)
+                          )}`,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'CTRL',
+                          val: prospectView
+                            ? (prospectView.control ?? 50)
+                            : scouted.control.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.control.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'MOV',
+                          val: prospectView
+                            ? (prospectView.movement ?? 50)
+                            : scouted.movement.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.movement.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'STAM',
+                          val: prospectView
+                            ? (prospectView.stamina ?? player.stamina)
+                            : showPitcherFreshness
+                              ? pitcherStam
                               : player.stamina,
-                            spread: 0,
-                            sub: undefined,
-                            isLiveStam: false,
-                          },
-                        ]
-                    ).map((attr) => (
-                      <div
-                        key={attr.label}
-                        data-testid={`player-card-attr-${attr.label.toLowerCase()}`}
-                        className="rounded-xl border py-1.5 px-1 min-w-0"
-                        style={{
-                          backgroundColor:
-                            !attr.isLiveStam && attr.val >= 80
-                              ? THEME.emeraldSoft
-                              : THEME.surfaceRecessed,
-                          borderColor:
-                            !attr.isLiveStam && attr.val >= 80
-                              ? THEME.emeraldBorder
-                              : THEME.borderHairline,
-                        }}>
-                        <div
-                          className="text-[9px] font-bold"
-                          style={{color: THEME.inkMuted}}>
-                          {attr.label}
-                        </div>
-                        <div
-                          className="font-bold text-sm"
-                          style={{
-                            color:
-                              attr.isLiveStam && pitcherFreshness
-                                ? pitcherFreshness.color
-                                : attr.val >= 80
-                                  ? THEME.emerald
-                                  : attr.val >= 65
-                                    ? THEME.inkPrimary
-                                    : THEME.inkSecondary,
-                          }}>
-                          {attr.val}
-                          {attr.isLiveStam ? '%' : ''}
-                          {attr.spread > 0 && (
-                            <span
-                              className="text-[9px] font-normal ml-0.5"
-                              style={{color: THEME.inkMuted}}>
-                              ±{attr.spread}
-                            </span>
-                          )}
-                        </div>
-                        {attr.sub && (
-                          <div
-                            className="text-[9px]"
-                            style={{color: THEME.inkMuted}}>
-                            {attr.sub} mph
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
+                          spread: 0,
+                          sub: undefined,
+                          isLiveStam: showPitcherFreshness && !prospectView,
+                        },
+                        {
+                          label: 'DEF',
+                          val: prospectView
+                            ? (prospectView.defense ?? 50)
+                            : scouted.defense.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.defense.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                      ]
+                    : [
+                        {
+                          label: 'CON',
+                          val: prospectView
+                            ? (prospectView.contact ?? 50)
+                            : scouted.contact.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.contact.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'PWR',
+                          val: prospectView
+                            ? (prospectView.power ?? 50)
+                            : scouted.power.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.power.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'SPD',
+                          val: prospectView
+                            ? (prospectView.speed ?? 50)
+                            : scouted.speed.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.speed.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'DEF',
+                          val: prospectView
+                            ? (prospectView.defense ?? 50)
+                            : scouted.defense.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.defense.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'VELO',
+                          val: prospectView
+                            ? (prospectView.velocity ?? 50)
+                            : scouted.velocity.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.velocity.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'CTRL',
+                          val: prospectView
+                            ? (prospectView.control ?? 50)
+                            : scouted.control.displayed,
+                          spread: prospectView
+                            ? prospectView.spread
+                            : scouted.control.spread,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                        {
+                          label: 'STAM',
+                          val: prospectView
+                            ? (prospectView.stamina ?? player.stamina)
+                            : player.stamina,
+                          spread: 0,
+                          sub: undefined,
+                          isLiveStam: false,
+                        },
+                      ];
 
-                {/* Contract, Origin & Draft Pedigree */}
+                  return (
+                    <div
+                      className="rounded-xl border overflow-hidden"
+                      style={{
+                        borderColor: THEME.borderHairline,
+                        backgroundColor: THEME.surfaceRecessed,
+                      }}>
+                      <table
+                        data-testid="player-card-ratings-grid"
+                        className="table-fixed w-full border-collapse text-center font-mono tabular-nums">
+                        <thead>
+                          <tr>
+                            {ratingCols.map((attr, idx) => {
+                              const isElite =
+                                !attr.isLiveStam && attr.val >= 80;
+                              return (
+                                <th
+                                  key={attr.label}
+                                  className={`px-0.5 pt-1.5 pb-0.5 text-[9.5px] sm:text-[10px] font-bold uppercase tracking-tight leading-none whitespace-nowrap ${
+                                    idx > 0 ? 'border-l' : ''
+                                  }`}
+                                  style={{
+                                    color: THEME.inkMuted,
+                                    backgroundColor: isElite
+                                      ? THEME.emeraldSoft
+                                      : THEME.surfaceRecessed,
+                                    borderColor: THEME.borderHairline,
+                                  }}>
+                                  {attr.label}
+                                </th>
+                              );
+                            })}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            {ratingCols.map((attr, idx) => {
+                              const isElite =
+                                !attr.isLiveStam && attr.val >= 80;
+                              const valColor =
+                                attr.isLiveStam && pitcherFreshness
+                                  ? pitcherFreshness.color
+                                  : attr.val >= 80
+                                    ? THEME.emerald
+                                    : attr.val >= 65
+                                      ? THEME.inkPrimary
+                                      : THEME.inkSecondary;
+                              return (
+                                <td
+                                  key={attr.label}
+                                  data-testid={`player-card-attr-${attr.label.toLowerCase()}`}
+                                  className={`px-0.5 pt-0.5 pb-1 align-top ${
+                                    idx > 0 ? 'border-l' : ''
+                                  }`}
+                                  style={{
+                                    backgroundColor: isElite
+                                      ? THEME.emeraldSoft
+                                      : THEME.surfaceRecessed,
+                                    borderColor: THEME.borderHairline,
+                                  }}>
+                                  <div
+                                    className={`${
+                                      isPitcher
+                                        ? 'text-xs sm:text-sm'
+                                        : 'text-[11px] sm:text-sm'
+                                    } font-bold leading-tight whitespace-nowrap`}
+                                    style={{color: valColor}}>
+                                    {attr.val}
+                                    {attr.isLiveStam ? '%' : ''}
+                                    {attr.sub && attr.spread > 0 && (
+                                      <span
+                                        className="text-[9px] font-normal ml-0.5"
+                                        style={{color: THEME.inkMuted}}>
+                                        ±{attr.spread}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div
+                                    className="text-[9px] leading-[12px] min-h-[12px] h-[12px] whitespace-nowrap"
+                                    style={{color: THEME.inkMuted}}>
+                                    {attr.sub
+                                      ? `${attr.sub} mph`
+                                      : attr.spread > 0
+                                        ? `±${attr.spread}`
+                                        : '\u00A0'}
+                                  </div>
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Contract, Origin & Draft Pedigree */}
+              <div className="col-span-2 sm:col-span-1 sm:col-start-2 min-w-0">
                 <div
-                  className="rounded-xl border p-2.5 text-xs space-y-1.5"
+                  className="rounded-xl border px-2.5 py-1.5 text-xs space-y-1"
                   style={{
                     backgroundColor: THEME.surfaceRecessed,
                     borderColor: THEME.borderHairline,
@@ -3180,7 +3233,7 @@ export function PlayerAlmanacModal({
                   {prospectView?.status === 'interviewed' &&
                     prospectView.interviewMakeupTrait && (
                       <div
-                        className="rounded-lg border p-2 mt-1 space-y-0.5"
+                        className="rounded-lg border p-1.5 mt-0.5 space-y-0.5"
                         style={{
                           backgroundColor: THEME.goldSoft,
                           borderColor: THEME.goldBorder,
@@ -3213,7 +3266,7 @@ export function PlayerAlmanacModal({
             {showPitcherFreshness && pitcherFreshness && (
               <div
                 data-testid="player-card-bullpen-freshness"
-                className="rounded-xl border p-3 space-y-2"
+                className="rounded-xl border px-2.5 py-1.5 space-y-1"
                 style={{
                   backgroundColor: THEME.surfaceRecessed,
                   borderColor:
@@ -3223,110 +3276,253 @@ export function PlayerAlmanacModal({
                         ? THEME.goldBorder
                         : THEME.borderHairline,
                 }}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="text-[10.5px] font-mono font-extrabold uppercase tracking-wider"
-                      style={{color: THEME.inkSecondary}}>
-                      {player.role === 'SP'
-                        ? 'Starter Stamina & Freshness'
-                        : 'Bullpen Stamina & Freshness'}
-                    </span>
-                    <span
-                      data-testid="player-card-bullpen-status-pill"
-                      className="px-2 py-0.5 rounded-md border text-[10px] font-mono font-extrabold uppercase tabular-nums"
+                {/* Row 1: Title + Status Pill */}
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span
+                    className="text-[10px] sm:text-[10.5px] font-mono font-extrabold uppercase tracking-wider min-w-0"
+                    style={{color: THEME.inkSecondary}}>
+                    {player.role === 'SP'
+                      ? 'Starter Stamina & Freshness'
+                      : 'Bullpen Stamina & Freshness'}
+                  </span>
+                  <span
+                    data-testid="player-card-bullpen-status-pill"
+                    className="px-1.5 py-0.5 rounded-md border text-[10px] font-mono font-extrabold uppercase tabular-nums shrink-0"
+                    style={{
+                      backgroundColor: pitcherFreshness.bg,
+                      borderColor: pitcherFreshness.border,
+                      color: pitcherFreshness.color,
+                    }}>
+                    {pitcherStam}% {pitcherFreshness.label}
+                  </span>
+                </div>
+
+                {/* Row 2: Thin Bar + Workload Status Text */}
+                <div className="flex items-center gap-2 min-w-0">
+                  <div
+                    className="h-1.5 flex-1 min-w-0 rounded-full overflow-hidden"
+                    style={{backgroundColor: THEME.cardBg}}>
+                    <div
+                      className="h-full rounded-full transition-all"
                       style={{
-                        backgroundColor: pitcherFreshness.bg,
-                        borderColor: pitcherFreshness.border,
-                        color: pitcherFreshness.color,
-                      }}>
-                      {pitcherStam}% {pitcherFreshness.label}
-                    </span>
+                        width: `${Math.max(3, pitcherStam)}%`,
+                        backgroundColor: pitcherFreshness.barColor,
+                      }}
+                    />
                   </div>
                   <span
-                    className="text-[11px] font-mono tabular-nums"
+                    className="text-[10.5px] font-mono tabular-nums shrink-0 max-w-[56%] text-right leading-tight"
                     style={{color: THEME.inkSecondary}}>
                     {formatRelieverWorkloadNote(player)}
                   </span>
                 </div>
 
-                {/* Progress Bar */}
+                {/* Row 3: Rest / Last Outing / 3-Day Load */}
                 <div
-                  className="h-2 w-full rounded-full overflow-hidden"
-                  style={{backgroundColor: THEME.cardBg}}>
-                  <div
-                    className="h-full rounded-full transition-all"
-                    style={{
-                      width: `${Math.max(3, pitcherStam)}%`,
-                      backgroundColor: pitcherFreshness.barColor,
-                    }}
-                  />
-                </div>
-
-                {/* Workload Breakdown & Penalty Warning */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
-                  <div
-                    className="flex flex-wrap items-center gap-x-3 gap-y-0.5"
-                    style={{color: THEME.inkMuted}}>
-                    {player.role === 'SP' ? (
-                      <span>
-                        Rest:{' '}
-                        <strong style={{color: THEME.inkPrimary}}>
-                          {player.restDays ?? 0}d
-                        </strong>
-                      </span>
-                    ) : (
-                      <span>
-                        Streak:{' '}
-                        <strong style={{color: THEME.inkPrimary}}>
-                          {(player.consecutiveDaysPitched ?? 0) > 0
-                            ? `${player.consecutiveDaysPitched}d straight`
-                            : '0d (Rested)'}
-                        </strong>
-                      </span>
-                    )}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] sm:text-[11px] font-mono tabular-nums"
+                  style={{color: THEME.inkMuted}}>
+                  {player.role === 'SP' ? (
                     <span>
-                      Last Outing:{' '}
+                      Rest:{' '}
                       <strong style={{color: THEME.inkPrimary}}>
-                        {(player.lastOutingPitches ?? 0) > 0
-                          ? `${player.lastOutingPitches}P`
-                          : '—'}
+                        {player.restDays ?? 0}d
                       </strong>
                     </span>
+                  ) : (
                     <span>
-                      3-Day Load:{' '}
+                      Streak:{' '}
                       <strong style={{color: THEME.inkPrimary}}>
-                        {player.recentPitches3d ?? 0}P
+                        {(player.consecutiveDaysPitched ?? 0) > 0
+                          ? `${player.consecutiveDaysPitched}d straight`
+                          : '0d (Rested)'}
                       </strong>
-                    </span>
-                  </div>
-                  {(pitcherFreshness.tier === 'TIRED' ||
-                    pitcherFreshness.tier === 'GASSED') && (
-                    <span
-                      className="text-[10.5px] font-bold"
-                      style={{color: pitcherFreshness.color}}>
-                      {!isBullpenRole
-                        ? '⚠ Recovering between starts — reduced pitch limit & command if started early'
-                        : pitcherFreshness.tier === 'GASSED'
-                          ? '⚠ Heavy stuff/control penalty & high injury risk'
-                          : '⚠ Reduced command/velocity & elevated injury risk'}
                     </span>
                   )}
+                  <span>
+                    Last Outing:{' '}
+                    <strong style={{color: THEME.inkPrimary}}>
+                      {(player.lastOutingPitches ?? 0) > 0
+                        ? `${player.lastOutingPitches}P`
+                        : '—'}
+                    </strong>
+                  </span>
+                  <span>
+                    3-Day Load:{' '}
+                    <strong style={{color: THEME.inkPrimary}}>
+                      {player.recentPitches3d ?? 0}P
+                    </strong>
+                  </span>
                 </div>
+
+                {(pitcherFreshness.tier === 'TIRED' ||
+                  pitcherFreshness.tier === 'GASSED') && (
+                  <div
+                    className="text-[10px] font-bold leading-tight"
+                    style={{color: pitcherFreshness.color}}>
+                    {!isBullpenRole
+                      ? '⚠ Recovering between starts — reduced pitch limit & command if started early'
+                      : pitcherFreshness.tier === 'GASSED'
+                        ? '⚠ Heavy stuff/control penalty & high injury risk'
+                        : '⚠ Reduced command/velocity & elevated injury risk'}
+                  </div>
+                )}
               </div>
             )}
 
-            {/* Decoupled Individual Fan Sentiment vs. Personal Player Morale */}
-            {!isDraftProspect && (
-              <PlayerSentimentAndMoralePanel player={player} />
-            )}
+            {/* Decoupled Individual Fan Sentiment vs. Personal Player Morale (Compact Side-by-Side Row) */}
+            {!isDraftProspect &&
+              (() => {
+                const sentiment = getSafeFanSentiment(player);
+                const tier = getFanSentimentTier(sentiment);
+                const sentimentIconColor =
+                  tier.id === 'BELOVED' ? tier.accentColor : tier.color;
+                const sentimentNote = getPlayerFanSentimentContextNote(player);
+
+                const morale = getSafePlayerMorale(player);
+                const mCol = almanacMoraleColor(morale);
+                const mLabel = almanacMoraleLabel(morale);
+                const moraleNote = getPlayerMoraleContextNote(player);
+
+                return (
+                  <div
+                    data-testid="player-sentiment-morale-panel"
+                    className="grid grid-cols-2 gap-1.5 sm:gap-2">
+                    {/* 1. Individual Fan Sentiment (Crowd Standing) */}
+                    <div
+                      data-testid="player-card-fan-sentiment"
+                      className="rounded-xl border px-2 py-1.5 sm:px-2.5 sm:py-2 space-y-1 min-w-0"
+                      style={{
+                        backgroundColor: THEME.surfaceRecessed,
+                        borderColor: tier.border,
+                      }}>
+                      <div className="flex items-center justify-between gap-1 min-w-0">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <FanSentimentSvgIcon
+                            tier={tier.id}
+                            size={13}
+                            color={sentimentIconColor}
+                          />
+                          <span
+                            className="text-[9.5px] sm:text-[10px] font-mono font-bold uppercase tracking-tight leading-tight min-w-0"
+                            style={{color: THEME.inkSecondary}}>
+                            Fan Sentiment
+                          </span>
+                        </div>
+                        <span
+                          className="font-mono text-xs sm:text-sm font-extrabold tabular-nums shrink-0"
+                          style={{color: tier.color}}>
+                          {sentiment}%
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] sm:text-[10px] font-mono font-extrabold uppercase tracking-tight leading-tight"
+                          style={{
+                            backgroundColor: tier.bg,
+                            borderColor: tier.border,
+                            color: tier.color,
+                          }}>
+                          {tier.label}
+                        </span>
+                        {player.badContractFlag && (
+                          <span
+                            className="px-1 py-0.5 rounded border text-[8.5px] font-mono font-extrabold uppercase leading-none"
+                            style={{
+                              backgroundColor: THEME.crimsonSoft,
+                              borderColor: THEME.crimsonBorder,
+                              color: THEME.crimson,
+                            }}>
+                            Bad Contract!
+                          </span>
+                        )}
+                      </div>
+
+                      <div
+                        className="w-full h-1.5 rounded-full overflow-hidden"
+                        style={{backgroundColor: '#0E1722'}}>
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${sentiment}%`,
+                            backgroundColor: tier.barColor,
+                          }}
+                        />
+                      </div>
+
+                      <p
+                        className="text-[10px] sm:text-[11px] leading-tight"
+                        style={{color: THEME.inkSecondary}}>
+                        {sentimentNote}
+                      </p>
+                    </div>
+
+                    {/* 2. Personal Player Morale (Strictly Decoupled from Fans) */}
+                    <div
+                      data-testid="player-card-personal-morale"
+                      className="rounded-xl border px-2 py-1.5 sm:px-2.5 sm:py-2 space-y-1 min-w-0"
+                      style={{
+                        backgroundColor: THEME.surfaceRecessed,
+                        borderColor: THEME.borderHairline,
+                      }}>
+                      <div className="flex items-center justify-between gap-1 min-w-0">
+                        <span
+                          className="text-[9.5px] sm:text-[10px] font-mono font-bold uppercase tracking-tight leading-tight min-w-0"
+                          style={{color: THEME.inkSecondary}}>
+                          Player Morale
+                        </span>
+                        <span
+                          className="font-mono text-xs sm:text-sm font-extrabold tabular-nums shrink-0"
+                          style={{color: mCol}}>
+                          {morale}%
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span
+                          className="inline-flex items-center px-1.5 py-0.5 rounded border text-[9px] sm:text-[10px] font-mono font-extrabold uppercase tracking-tight leading-tight"
+                          style={{
+                            backgroundColor: 'rgba(255,255,255,0.04)',
+                            borderColor: THEME.borderStrong,
+                            color: mCol,
+                          }}>
+                          {mLabel}
+                        </span>
+                        <span
+                          className="hidden sm:inline text-[10px] font-mono"
+                          style={{color: THEME.inkMuted}}>
+                          Decoupled from crowd
+                        </span>
+                      </div>
+
+                      <div
+                        className="w-full h-1.5 rounded-full overflow-hidden"
+                        style={{backgroundColor: '#0E1722'}}>
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${morale}%`,
+                            backgroundColor: mCol,
+                          }}
+                        />
+                      </div>
+
+                      <p
+                        className="text-[10px] sm:text-[11px] leading-tight"
+                        style={{color: THEME.inkSecondary}}>
+                        {moraleNote}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
 
             {/* PLB Regular-Season Stat Line */}
             <div
               className="rounded-xl border overflow-hidden"
               style={{borderColor: THEME.borderHairline}}>
               <div
-                className="px-3 py-1.5 border-b flex items-center justify-between text-xs font-bold uppercase tracking-wider"
+                className="px-2.5 py-1 border-b flex items-center justify-between text-xs font-bold uppercase tracking-wider"
                 style={{
                   backgroundColor: THEME.headerBg,
                   borderColor: THEME.borderHairline,
@@ -3339,7 +3535,7 @@ export function PlayerAlmanacModal({
                 </span>
               </div>
               <div
-                className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto p-2"
+                className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto px-1.5 py-1"
                 style={{backgroundColor: THEME.surfaceRecessed}}>
                 {!isPitcher ? (
                   <table
@@ -3348,67 +3544,67 @@ export function PlayerAlmanacModal({
                     style={{fontFamily: THEME.fontMono}}>
                     <thead>
                       <tr style={{color: THEME.inkMuted}}>
-                        <th className="px-1.5 py-1">G</th>
-                        <th className="px-1.5 py-1">AB</th>
-                        <th className="px-1.5 py-1">AVG</th>
-                        <th className="px-1.5 py-1">OBP</th>
-                        <th className="px-1.5 py-1">SLG</th>
-                        <th className="px-1.5 py-1">OPS</th>
-                        <th className="px-1.5 py-1">wOBA</th>
-                        <th className="px-1.5 py-1">H</th>
-                        <th className="px-1.5 py-1">1B</th>
-                        <th className="px-1.5 py-1">2B</th>
-                        <th className="px-1.5 py-1">3B</th>
-                        <th className="px-1.5 py-1">HR</th>
-                        <th className="px-1.5 py-1">R</th>
-                        <th className="px-1.5 py-1">RBI</th>
-                        <th className="px-1.5 py-1">BB</th>
-                        <th className="px-1.5 py-1">SF</th>
-                        <th className="px-1.5 py-1">SB</th>
-                        <th className="px-1.5 py-1">SBA</th>
-                        <th className="px-1.5 py-1">SB%</th>
-                        <th className="px-1.5 py-1">RC</th>
-                        <th className="px-1.5 py-1">WAR</th>
+                        <th className="px-1.5 py-0.5">G</th>
+                        <th className="px-1.5 py-0.5">AB</th>
+                        <th className="px-1.5 py-0.5">AVG</th>
+                        <th className="px-1.5 py-0.5">OBP</th>
+                        <th className="px-1.5 py-0.5">SLG</th>
+                        <th className="px-1.5 py-0.5">OPS</th>
+                        <th className="px-1.5 py-0.5">wOBA</th>
+                        <th className="px-1.5 py-0.5">H</th>
+                        <th className="px-1.5 py-0.5">1B</th>
+                        <th className="px-1.5 py-0.5">2B</th>
+                        <th className="px-1.5 py-0.5">3B</th>
+                        <th className="px-1.5 py-0.5">HR</th>
+                        <th className="px-1.5 py-0.5">R</th>
+                        <th className="px-1.5 py-0.5">RBI</th>
+                        <th className="px-1.5 py-0.5">BB</th>
+                        <th className="px-1.5 py-0.5">SF</th>
+                        <th className="px-1.5 py-0.5">SB</th>
+                        <th className="px-1.5 py-0.5">SBA</th>
+                        <th className="px-1.5 py-0.5">SB%</th>
+                        <th className="px-1.5 py-0.5">RC</th>
+                        <th className="px-1.5 py-0.5">WAR</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr className="font-semibold">
-                        <td className="px-1.5 py-1">{seasonBatStats.g}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.ab}</td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">{seasonBatStats.g}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.ab}</td>
+                        <td className="px-1.5 py-0.5">
                           {formatRate(seasonBatStats.avg)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(seasonBatStats.obp)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(seasonBatStats.slg)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(seasonBatStats.ops)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(seasonBatStats.woba)}
                         </td>
-                        <td className="px-1.5 py-1">{seasonBatStats.h}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.singles}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.doubles}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.triples}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.hr}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.r}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.rbi}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.bb}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.sf}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.sb}</td>
-                        <td className="px-1.5 py-1">{seasonBatStats.sba}</td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">{seasonBatStats.h}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.singles}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.doubles}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.triples}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.hr}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.r}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.rbi}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.bb}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.sf}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.sb}</td>
+                        <td className="px-1.5 py-0.5">{seasonBatStats.sba}</td>
+                        <td className="px-1.5 py-0.5">
                           {formatSbPct(seasonBatStats.sbPct)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRC(seasonBatStats.rc)}
                         </td>
                         <td
-                          className="px-1.5 py-1"
+                          className="px-1.5 py-0.5"
                           style={{
                             color:
                               seasonBatStats.war >= 3.0
@@ -3429,71 +3625,71 @@ export function PlayerAlmanacModal({
                     style={{fontFamily: THEME.fontMono}}>
                     <thead>
                       <tr style={{color: THEME.inkMuted}}>
-                        <th className="px-1.5 py-1">G</th>
-                        <th className="px-1.5 py-1">GS</th>
-                        <th className="px-1.5 py-1">CG</th>
-                        <th className="px-1.5 py-1">SHO</th>
-                        <th className="px-1.5 py-1">W</th>
-                        <th className="px-1.5 py-1">L</th>
-                        <th className="px-1.5 py-1">ERA</th>
-                        <th className="px-1.5 py-1">FIP</th>
-                        <th className="px-1.5 py-1">WHIP</th>
-                        <th className="px-1.5 py-1">BAA</th>
-                        <th className="px-1.5 py-1">IP</th>
-                        <th className="px-1.5 py-1">H</th>
-                        <th className="px-1.5 py-1">R</th>
-                        <th className="px-1.5 py-1">ER</th>
-                        <th className="px-1.5 py-1">BB</th>
-                        <th className="px-1.5 py-1">SO</th>
-                        <th className="px-1.5 py-1">K/9</th>
-                        <th className="px-1.5 py-1">BB/9</th>
-                        <th className="px-1.5 py-1">SV</th>
-                        <th className="px-1.5 py-1">BS</th>
-                        <th className="px-1.5 py-1">QS</th>
-                        <th className="px-1.5 py-1">E</th>
-                        <th className="px-1.5 py-1">WAR</th>
+                        <th className="px-1.5 py-0.5">G</th>
+                        <th className="px-1.5 py-0.5">GS</th>
+                        <th className="px-1.5 py-0.5">CG</th>
+                        <th className="px-1.5 py-0.5">SHO</th>
+                        <th className="px-1.5 py-0.5">W</th>
+                        <th className="px-1.5 py-0.5">L</th>
+                        <th className="px-1.5 py-0.5">ERA</th>
+                        <th className="px-1.5 py-0.5">FIP</th>
+                        <th className="px-1.5 py-0.5">WHIP</th>
+                        <th className="px-1.5 py-0.5">BAA</th>
+                        <th className="px-1.5 py-0.5">IP</th>
+                        <th className="px-1.5 py-0.5">H</th>
+                        <th className="px-1.5 py-0.5">R</th>
+                        <th className="px-1.5 py-0.5">ER</th>
+                        <th className="px-1.5 py-0.5">BB</th>
+                        <th className="px-1.5 py-0.5">SO</th>
+                        <th className="px-1.5 py-0.5">K/9</th>
+                        <th className="px-1.5 py-0.5">BB/9</th>
+                        <th className="px-1.5 py-0.5">SV</th>
+                        <th className="px-1.5 py-0.5">BS</th>
+                        <th className="px-1.5 py-0.5">QS</th>
+                        <th className="px-1.5 py-0.5">E</th>
+                        <th className="px-1.5 py-0.5">WAR</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr className="font-semibold">
-                        <td className="px-1.5 py-1">{seasonPitStats.g}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.gs}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.cg}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.sho}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.w}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.l}</td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">{seasonPitStats.g}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.gs}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.cg}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.sho}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.w}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.l}</td>
+                        <td className="px-1.5 py-0.5">
                           {formatERA(seasonPitStats.era, seasonPitStats.outs)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatFIP(seasonPitStats.fip)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate2(seasonPitStats.whip)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatBAA(seasonPitStats.baa)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatIP(seasonPitStats.outs)}
                         </td>
-                        <td className="px-1.5 py-1">{seasonPitStats.h}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.r}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.er}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.bb}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.so}</td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">{seasonPitStats.h}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.r}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.er}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.bb}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.so}</td>
+                        <td className="px-1.5 py-0.5">
                           {formatRate2(seasonPitStats.k9)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate2(seasonPitStats.bb9)}
                         </td>
-                        <td className="px-1.5 py-1">{seasonPitStats.sv}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.bs}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.qs}</td>
-                        <td className="px-1.5 py-1">{seasonPitStats.errors}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.sv}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.bs}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.qs}</td>
+                        <td className="px-1.5 py-0.5">{seasonPitStats.errors}</td>
                         <td
-                          className="px-1.5 py-1"
+                          className="px-1.5 py-0.5"
                           style={{
                             color:
                               seasonPitStats.war >= 3.0
@@ -3517,7 +3713,7 @@ export function PlayerAlmanacModal({
               className="rounded-xl border overflow-hidden"
               style={{borderColor: 'rgba(212, 165, 83, 0.42)'}}>
               <div
-                className="px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-1.5 text-xs font-bold uppercase tracking-wider"
+                className="px-2.5 py-1 border-b flex flex-wrap items-center justify-between gap-1.5 text-xs font-bold uppercase tracking-wider"
                 style={{
                   backgroundColor: 'rgba(180, 126, 43, 0.14)',
                   borderColor: 'rgba(212, 165, 83, 0.35)',
@@ -3541,7 +3737,7 @@ export function PlayerAlmanacModal({
                 )}
               </div>
               <div
-                className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto p-2"
+                className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto px-1.5 py-1"
                 style={{backgroundColor: THEME.surfaceRecessed}}>
                 {!isPitcher ? (
                   <table
@@ -3550,93 +3746,93 @@ export function PlayerAlmanacModal({
                     style={{fontFamily: THEME.fontMono}}>
                     <thead>
                       <tr style={{color: THEME.inkMuted}}>
-                        <th className="px-1.5 py-1">G</th>
-                        <th className="px-1.5 py-1">AB</th>
-                        <th className="px-1.5 py-1">AVG</th>
-                        <th className="px-1.5 py-1">OBP</th>
-                        <th className="px-1.5 py-1">SLG</th>
-                        <th className="px-1.5 py-1">OPS</th>
-                        <th className="px-1.5 py-1">wOBA</th>
-                        <th className="px-1.5 py-1">H</th>
-                        <th className="px-1.5 py-1">1B</th>
-                        <th className="px-1.5 py-1">2B</th>
-                        <th className="px-1.5 py-1">3B</th>
-                        <th className="px-1.5 py-1">HR</th>
-                        <th className="px-1.5 py-1">R</th>
-                        <th className="px-1.5 py-1">RBI</th>
-                        <th className="px-1.5 py-1">BB</th>
-                        <th className="px-1.5 py-1">SF</th>
-                        <th className="px-1.5 py-1">SB</th>
-                        <th className="px-1.5 py-1">SBA</th>
-                        <th className="px-1.5 py-1">SB%</th>
-                        <th className="px-1.5 py-1">RC</th>
-                        <th className="px-1.5 py-1">WAR</th>
+                        <th className="px-1.5 py-0.5">G</th>
+                        <th className="px-1.5 py-0.5">AB</th>
+                        <th className="px-1.5 py-0.5">AVG</th>
+                        <th className="px-1.5 py-0.5">OBP</th>
+                        <th className="px-1.5 py-0.5">SLG</th>
+                        <th className="px-1.5 py-0.5">OPS</th>
+                        <th className="px-1.5 py-0.5">wOBA</th>
+                        <th className="px-1.5 py-0.5">H</th>
+                        <th className="px-1.5 py-0.5">1B</th>
+                        <th className="px-1.5 py-0.5">2B</th>
+                        <th className="px-1.5 py-0.5">3B</th>
+                        <th className="px-1.5 py-0.5">HR</th>
+                        <th className="px-1.5 py-0.5">R</th>
+                        <th className="px-1.5 py-0.5">RBI</th>
+                        <th className="px-1.5 py-0.5">BB</th>
+                        <th className="px-1.5 py-0.5">SF</th>
+                        <th className="px-1.5 py-0.5">SB</th>
+                        <th className="px-1.5 py-0.5">SBA</th>
+                        <th className="px-1.5 py-0.5">SB%</th>
+                        <th className="px-1.5 py-0.5">RC</th>
+                        <th className="px-1.5 py-0.5">WAR</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr className="font-semibold">
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.g.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.ab.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(careerBatStats.avg)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(careerBatStats.obp)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(careerBatStats.slg)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(careerBatStats.ops)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate(careerBatStats.woba)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.h.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.singles.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.doubles.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.triples.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.hr.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.r.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.rbi.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.bb.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.sf.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.sb.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerBatStats.sba.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatSbPct(careerBatStats.sbPct)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRC(careerBatStats.rc)}
                         </td>
                         <td
-                          className="px-1.5 py-1"
+                          className="px-1.5 py-0.5"
                           style={{
                             color:
                               careerBatStats.war >= 5.0
@@ -3657,107 +3853,107 @@ export function PlayerAlmanacModal({
                     style={{fontFamily: THEME.fontMono}}>
                     <thead>
                       <tr style={{color: THEME.inkMuted}}>
-                        <th className="px-1.5 py-1">G</th>
-                        <th className="px-1.5 py-1">GS</th>
-                        <th className="px-1.5 py-1">CG</th>
-                        <th className="px-1.5 py-1">SHO</th>
-                        <th className="px-1.5 py-1">W</th>
-                        <th className="px-1.5 py-1">L</th>
-                        <th className="px-1.5 py-1">ERA</th>
-                        <th className="px-1.5 py-1">FIP</th>
-                        <th className="px-1.5 py-1">WHIP</th>
-                        <th className="px-1.5 py-1">BAA</th>
-                        <th className="px-1.5 py-1">IP</th>
-                        <th className="px-1.5 py-1">H</th>
-                        <th className="px-1.5 py-1">R</th>
-                        <th className="px-1.5 py-1">ER</th>
-                        <th className="px-1.5 py-1">BB</th>
-                        <th className="px-1.5 py-1">SO</th>
-                        <th className="px-1.5 py-1">K/9</th>
-                        <th className="px-1.5 py-1">BB/9</th>
-                        <th className="px-1.5 py-1">SV</th>
-                        <th className="px-1.5 py-1">BS</th>
-                        <th className="px-1.5 py-1">QS</th>
-                        <th className="px-1.5 py-1">E</th>
-                        <th className="px-1.5 py-1">WAR</th>
+                        <th className="px-1.5 py-0.5">G</th>
+                        <th className="px-1.5 py-0.5">GS</th>
+                        <th className="px-1.5 py-0.5">CG</th>
+                        <th className="px-1.5 py-0.5">SHO</th>
+                        <th className="px-1.5 py-0.5">W</th>
+                        <th className="px-1.5 py-0.5">L</th>
+                        <th className="px-1.5 py-0.5">ERA</th>
+                        <th className="px-1.5 py-0.5">FIP</th>
+                        <th className="px-1.5 py-0.5">WHIP</th>
+                        <th className="px-1.5 py-0.5">BAA</th>
+                        <th className="px-1.5 py-0.5">IP</th>
+                        <th className="px-1.5 py-0.5">H</th>
+                        <th className="px-1.5 py-0.5">R</th>
+                        <th className="px-1.5 py-0.5">ER</th>
+                        <th className="px-1.5 py-0.5">BB</th>
+                        <th className="px-1.5 py-0.5">SO</th>
+                        <th className="px-1.5 py-0.5">K/9</th>
+                        <th className="px-1.5 py-0.5">BB/9</th>
+                        <th className="px-1.5 py-0.5">SV</th>
+                        <th className="px-1.5 py-0.5">BS</th>
+                        <th className="px-1.5 py-0.5">QS</th>
+                        <th className="px-1.5 py-0.5">E</th>
+                        <th className="px-1.5 py-0.5">WAR</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr className="font-semibold">
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.g.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.gs.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.cg.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.sho.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.w.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.l.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.outs > 0
                             ? formatERA(careerPitStats.era, careerPitStats.outs)
                             : '—'}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatFIP(careerPitStats.fip)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.outs > 0
                             ? formatRate2(careerPitStats.whip)
                             : '—'}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.outs > 0
                             ? formatBAA(careerPitStats.baa)
                             : '—'}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatIP(careerPitStats.outs)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.h.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.r.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.er.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.bb.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.so.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate2(careerPitStats.k9)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {formatRate2(careerPitStats.bb9)}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.sv.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.bs.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.qs.toLocaleString('en-US')}
                         </td>
-                        <td className="px-1.5 py-1">
+                        <td className="px-1.5 py-0.5">
                           {careerPitStats.errors.toLocaleString('en-US')}
                         </td>
                         <td
-                          className="px-1.5 py-1"
+                          className="px-1.5 py-0.5"
                           style={{
                             color:
                               careerPitStats.war >= 5.0
@@ -3785,7 +3981,7 @@ export function PlayerAlmanacModal({
                   : THEME.borderHairline,
               }}>
               <div
-                className="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider"
+                className="px-2.5 py-1 border-b flex items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider"
                 style={{
                   backgroundColor: hasPlayoffStats
                     ? THEME.goldSoft
@@ -3811,7 +4007,7 @@ export function PlayerAlmanacModal({
               {!hasPlayoffStats ? (
                 <div
                   data-testid="player-card-playoffs-empty"
-                  className="px-3 py-2 text-xs font-mono"
+                  className="px-2.5 py-1.5 text-xs font-mono"
                   style={{
                     backgroundColor: THEME.surfaceRecessed,
                     color: THEME.inkSecondary,
@@ -3820,7 +4016,7 @@ export function PlayerAlmanacModal({
                 </div>
               ) : (
                 <div
-                  className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto p-2"
+                  className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto px-1.5 py-1"
                   style={{backgroundColor: THEME.surfaceRecessed}}>
                   {!isPitcher ? (
                     <table
@@ -3829,61 +4025,61 @@ export function PlayerAlmanacModal({
                       style={{fontFamily: THEME.fontMono}}>
                       <thead>
                         <tr style={{color: THEME.inkMuted}}>
-                          <th className="px-1.5 py-1">G</th>
-                          <th className="px-1.5 py-1">PA</th>
-                          <th className="px-1.5 py-1">AB</th>
-                          <th className="px-1.5 py-1">R</th>
-                          <th className="px-1.5 py-1">H</th>
-                          <th className="px-1.5 py-1">HR</th>
-                          <th className="px-1.5 py-1">RBI</th>
-                          <th className="px-1.5 py-1">BB</th>
-                          <th className="px-1.5 py-1">SO</th>
-                          <th className="px-1.5 py-1">AVG</th>
-                          <th className="px-1.5 py-1">OBP</th>
-                          <th className="px-1.5 py-1">SLG</th>
-                          <th className="px-1.5 py-1">OPS</th>
+                          <th className="px-1.5 py-0.5">G</th>
+                          <th className="px-1.5 py-0.5">PA</th>
+                          <th className="px-1.5 py-0.5">AB</th>
+                          <th className="px-1.5 py-0.5">R</th>
+                          <th className="px-1.5 py-0.5">H</th>
+                          <th className="px-1.5 py-0.5">HR</th>
+                          <th className="px-1.5 py-0.5">RBI</th>
+                          <th className="px-1.5 py-0.5">BB</th>
+                          <th className="px-1.5 py-0.5">SO</th>
+                          <th className="px-1.5 py-0.5">AVG</th>
+                          <th className="px-1.5 py-0.5">OBP</th>
+                          <th className="px-1.5 py-0.5">SLG</th>
+                          <th className="px-1.5 py-0.5">OPS</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr className="font-semibold">
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.g.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.pa.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.ab.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.r.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.h.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.hr.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.rbi.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.bb.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.so.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.avgDisplay}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.obpDisplay}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffBatStats.slgDisplay}
                           </td>
                           <td
-                            className="px-1.5 py-1"
+                            className="px-1.5 py-0.5"
                             style={{
                               color:
                                 playoffBatStats.ops >= 0.85
@@ -3902,40 +4098,40 @@ export function PlayerAlmanacModal({
                       style={{fontFamily: THEME.fontMono}}>
                       <thead>
                         <tr style={{color: THEME.inkMuted}}>
-                          <th className="px-1.5 py-1">G</th>
-                          <th className="px-1.5 py-1">GS</th>
-                          <th className="px-1.5 py-1">IP</th>
-                          <th className="px-1.5 py-1">W</th>
-                          <th className="px-1.5 py-1">L</th>
-                          <th className="px-1.5 py-1">SV</th>
-                          <th className="px-1.5 py-1">ERA</th>
-                          <th className="px-1.5 py-1">SO</th>
-                          <th className="px-1.5 py-1">BB</th>
-                          <th className="px-1.5 py-1">WHIP</th>
+                          <th className="px-1.5 py-0.5">G</th>
+                          <th className="px-1.5 py-0.5">GS</th>
+                          <th className="px-1.5 py-0.5">IP</th>
+                          <th className="px-1.5 py-0.5">W</th>
+                          <th className="px-1.5 py-0.5">L</th>
+                          <th className="px-1.5 py-0.5">SV</th>
+                          <th className="px-1.5 py-0.5">ERA</th>
+                          <th className="px-1.5 py-0.5">SO</th>
+                          <th className="px-1.5 py-0.5">BB</th>
+                          <th className="px-1.5 py-0.5">WHIP</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr className="font-semibold">
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.g.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.gs.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.ipDisplay}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.w.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.l.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.sv.toLocaleString('en-US')}
                           </td>
                           <td
-                            className="px-1.5 py-1"
+                            className="px-1.5 py-0.5"
                             style={{
                               color:
                                 playoffPitStats.outs > 0 &&
@@ -3945,13 +4141,13 @@ export function PlayerAlmanacModal({
                             }}>
                             {playoffPitStats.eraDisplay}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.so.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.bb.toLocaleString('en-US')}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {playoffPitStats.whipDisplay}
                           </td>
                         </tr>
@@ -3973,7 +4169,7 @@ export function PlayerAlmanacModal({
                     : THEME.borderHairline,
               }}>
               <div
-                className="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider"
+                className="px-2.5 py-1 border-b flex items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider"
                 style={{
                   backgroundColor: THEME.headerBg,
                   borderColor: THEME.borderHairline,
@@ -3998,7 +4194,7 @@ export function PlayerAlmanacModal({
               {accolades.length === 0 ? (
                 <div
                   data-testid="player-card-accolades-empty"
-                  className="px-3 py-2 text-xs font-mono"
+                  className="px-2.5 py-1.5 text-xs font-mono"
                   style={{
                     backgroundColor: THEME.surfaceRecessed,
                     color: THEME.inkSecondary,
@@ -4008,7 +4204,7 @@ export function PlayerAlmanacModal({
               ) : (
                 <div
                   data-testid="player-card-accolades-list"
-                  className="p-2.5 flex flex-wrap gap-1.5"
+                  className="px-2.5 py-1.5 flex flex-wrap gap-1.5"
                   style={{backgroundColor: THEME.surfaceRecessed}}>
                   {accolades.map((badge) => {
                     const st = ACCOLADE_BADGE_STYLES[badge.tone];
@@ -4040,7 +4236,7 @@ export function PlayerAlmanacModal({
                 className="rounded-xl border overflow-hidden"
                 style={{borderColor: THEME.infoBorder}}>
                 <div
-                  className="px-3 py-1.5 border-b flex items-center justify-between text-xs font-bold uppercase tracking-wider"
+                  className="px-2.5 py-1 border-b flex items-center justify-between text-xs font-bold uppercase tracking-wider"
                   style={{
                     backgroundColor: THEME.infoBg,
                     borderColor: THEME.infoBorder,
@@ -4052,7 +4248,7 @@ export function PlayerAlmanacModal({
                   </span>
                 </div>
                 <div
-                  className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto p-2"
+                  className="w-full max-w-full overflow-x-auto overscroll-x-contain touch-auto px-1.5 py-1"
                   style={{backgroundColor: THEME.surfaceRecessed}}>
                   {!isPitcher ? (
                     <table
@@ -4060,66 +4256,66 @@ export function PlayerAlmanacModal({
                       style={{fontFamily: THEME.fontMono}}>
                       <thead>
                         <tr style={{color: THEME.inkMuted}}>
-                          <th className="px-1.5 py-1">G</th>
-                          <th className="px-1.5 py-1">AB</th>
-                          <th className="px-1.5 py-1">AVG</th>
-                          <th className="px-1.5 py-1">OBP</th>
-                          <th className="px-1.5 py-1">SLG</th>
-                          <th className="px-1.5 py-1">OPS</th>
-                          <th className="px-1.5 py-1">wOBA</th>
-                          <th className="px-1.5 py-1">H</th>
-                          <th className="px-1.5 py-1">1B</th>
-                          <th className="px-1.5 py-1">2B</th>
-                          <th className="px-1.5 py-1">3B</th>
-                          <th className="px-1.5 py-1">HR</th>
-                          <th className="px-1.5 py-1">R</th>
-                          <th className="px-1.5 py-1">RBI</th>
-                          <th className="px-1.5 py-1">BB</th>
-                          <th className="px-1.5 py-1">SF</th>
-                          <th className="px-1.5 py-1">SB</th>
-                          <th className="px-1.5 py-1">SBA</th>
-                          <th className="px-1.5 py-1">SB%</th>
-                          <th className="px-1.5 py-1">RC</th>
-                          <th className="px-1.5 py-1">WAR</th>
+                          <th className="px-1.5 py-0.5">G</th>
+                          <th className="px-1.5 py-0.5">AB</th>
+                          <th className="px-1.5 py-0.5">AVG</th>
+                          <th className="px-1.5 py-0.5">OBP</th>
+                          <th className="px-1.5 py-0.5">SLG</th>
+                          <th className="px-1.5 py-0.5">OPS</th>
+                          <th className="px-1.5 py-0.5">wOBA</th>
+                          <th className="px-1.5 py-0.5">H</th>
+                          <th className="px-1.5 py-0.5">1B</th>
+                          <th className="px-1.5 py-0.5">2B</th>
+                          <th className="px-1.5 py-0.5">3B</th>
+                          <th className="px-1.5 py-0.5">HR</th>
+                          <th className="px-1.5 py-0.5">R</th>
+                          <th className="px-1.5 py-0.5">RBI</th>
+                          <th className="px-1.5 py-0.5">BB</th>
+                          <th className="px-1.5 py-0.5">SF</th>
+                          <th className="px-1.5 py-0.5">SB</th>
+                          <th className="px-1.5 py-0.5">SBA</th>
+                          <th className="px-1.5 py-0.5">SB%</th>
+                          <th className="px-1.5 py-0.5">RC</th>
+                          <th className="px-1.5 py-0.5">WAR</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr className="font-semibold">
-                          <td className="px-1.5 py-1">{minorBatStats.g}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.ab}</td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">{minorBatStats.g}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.ab}</td>
+                          <td className="px-1.5 py-0.5">
                             {formatRate(minorBatStats.avg)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRate(minorBatStats.obp)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRate(minorBatStats.slg)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRate(minorBatStats.ops)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRate(minorBatStats.woba)}
                           </td>
-                          <td className="px-1.5 py-1">{minorBatStats.h}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.singles}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.doubles}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.triples}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.hr}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.r}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.rbi}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.bb}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.sf}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.sb}</td>
-                          <td className="px-1.5 py-1">{minorBatStats.sba}</td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">{minorBatStats.h}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.singles}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.doubles}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.triples}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.hr}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.r}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.rbi}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.bb}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.sf}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.sb}</td>
+                          <td className="px-1.5 py-0.5">{minorBatStats.sba}</td>
+                          <td className="px-1.5 py-0.5">
                             {formatSbPct(minorBatStats.sbPct)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRC(minorBatStats.rc)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatWAR(minorBatStats.war)}
                           </td>
                         </tr>
@@ -4131,70 +4327,70 @@ export function PlayerAlmanacModal({
                       style={{fontFamily: THEME.fontMono}}>
                       <thead>
                         <tr style={{color: THEME.inkMuted}}>
-                          <th className="px-1.5 py-1">G</th>
-                          <th className="px-1.5 py-1">GS</th>
-                          <th className="px-1.5 py-1">CG</th>
-                          <th className="px-1.5 py-1">SHO</th>
-                          <th className="px-1.5 py-1">W</th>
-                          <th className="px-1.5 py-1">L</th>
-                          <th className="px-1.5 py-1">ERA</th>
-                          <th className="px-1.5 py-1">FIP</th>
-                          <th className="px-1.5 py-1">WHIP</th>
-                          <th className="px-1.5 py-1">BAA</th>
-                          <th className="px-1.5 py-1">IP</th>
-                          <th className="px-1.5 py-1">H</th>
-                          <th className="px-1.5 py-1">R</th>
-                          <th className="px-1.5 py-1">ER</th>
-                          <th className="px-1.5 py-1">BB</th>
-                          <th className="px-1.5 py-1">SO</th>
-                          <th className="px-1.5 py-1">K/9</th>
-                          <th className="px-1.5 py-1">BB/9</th>
-                          <th className="px-1.5 py-1">SV</th>
-                          <th className="px-1.5 py-1">BS</th>
-                          <th className="px-1.5 py-1">QS</th>
-                          <th className="px-1.5 py-1">E</th>
-                          <th className="px-1.5 py-1">WAR</th>
+                          <th className="px-1.5 py-0.5">G</th>
+                          <th className="px-1.5 py-0.5">GS</th>
+                          <th className="px-1.5 py-0.5">CG</th>
+                          <th className="px-1.5 py-0.5">SHO</th>
+                          <th className="px-1.5 py-0.5">W</th>
+                          <th className="px-1.5 py-0.5">L</th>
+                          <th className="px-1.5 py-0.5">ERA</th>
+                          <th className="px-1.5 py-0.5">FIP</th>
+                          <th className="px-1.5 py-0.5">WHIP</th>
+                          <th className="px-1.5 py-0.5">BAA</th>
+                          <th className="px-1.5 py-0.5">IP</th>
+                          <th className="px-1.5 py-0.5">H</th>
+                          <th className="px-1.5 py-0.5">R</th>
+                          <th className="px-1.5 py-0.5">ER</th>
+                          <th className="px-1.5 py-0.5">BB</th>
+                          <th className="px-1.5 py-0.5">SO</th>
+                          <th className="px-1.5 py-0.5">K/9</th>
+                          <th className="px-1.5 py-0.5">BB/9</th>
+                          <th className="px-1.5 py-0.5">SV</th>
+                          <th className="px-1.5 py-0.5">BS</th>
+                          <th className="px-1.5 py-0.5">QS</th>
+                          <th className="px-1.5 py-0.5">E</th>
+                          <th className="px-1.5 py-0.5">WAR</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr className="font-semibold">
-                          <td className="px-1.5 py-1">{minorPitStats.g}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.gs}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.cg}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.sho}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.w}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.l}</td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">{minorPitStats.g}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.gs}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.cg}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.sho}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.w}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.l}</td>
+                          <td className="px-1.5 py-0.5">
                             {formatERA(minorPitStats.era, minorPitStats.outs)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatFIP(minorPitStats.fip)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRate2(minorPitStats.whip)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatBAA(minorPitStats.baa)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatIP(minorPitStats.outs)}
                           </td>
-                          <td className="px-1.5 py-1">{minorPitStats.h}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.r}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.er}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.bb}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.so}</td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">{minorPitStats.h}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.r}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.er}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.bb}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.so}</td>
+                          <td className="px-1.5 py-0.5">
                             {formatRate2(minorPitStats.k9)}
                           </td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">
                             {formatRate2(minorPitStats.bb9)}
                           </td>
-                          <td className="px-1.5 py-1">{minorPitStats.sv}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.bs}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.qs}</td>
-                          <td className="px-1.5 py-1">{minorPitStats.errors}</td>
-                          <td className="px-1.5 py-1">
+                          <td className="px-1.5 py-0.5">{minorPitStats.sv}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.bs}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.qs}</td>
+                          <td className="px-1.5 py-0.5">{minorPitStats.errors}</td>
+                          <td className="px-1.5 py-0.5">
                             {formatPitcherWAR(minorPitStats.war)}
                           </td>
                         </tr>
@@ -4209,7 +4405,7 @@ export function PlayerAlmanacModal({
 
         {/* Non-Scrolling Sticky Footer for Quick Contextual Actions */}
         <div
-          className="px-3.5 sm:px-4 py-2.5 border-t flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0"
+          className="px-2.5 sm:px-4 py-2 sm:py-2.5 border-t flex flex-nowrap sm:flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0"
           style={{
             backgroundColor: THEME.headerBg,
             borderColor: THEME.borderHairline,
@@ -4220,7 +4416,7 @@ export function PlayerAlmanacModal({
               <button
                 type="button"
                 onClick={() => onScoutProspect(player.id)}
-                className="px-3.5 py-2 min-h-[40px] rounded-xl font-bold text-xs sm:text-sm"
+                className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 min-h-[40px] rounded-xl font-bold text-[11px] sm:text-sm leading-tight text-center inline-flex items-center justify-center"
                 style={{backgroundColor: THEME.infoText, color: '#0A1118'}}>
                 SCOUT ({prospectScoutDays}d
                 {queueSummary && queueSummary.totalQueuedDays > 0
@@ -4236,7 +4432,7 @@ export function PlayerAlmanacModal({
               <button
                 type="button"
                 onClick={() => onCancelScouting(player.id)}
-                className="px-3 py-2 min-h-[40px] rounded-xl border font-bold text-xs sm:text-sm hover:bg-[#2E171C]"
+                className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3 py-1.5 sm:py-2 min-h-[40px] rounded-xl border font-bold text-[11px] sm:text-sm leading-tight text-center inline-flex items-center justify-center hover:bg-[#2E171C]"
                 style={{
                   backgroundColor: THEME.crimsonSoft,
                   borderColor: THEME.crimsonBorder,
@@ -4254,7 +4450,7 @@ export function PlayerAlmanacModal({
                 type="button"
                 disabled={!canAffordInterview}
                 onClick={() => onInterviewProspect(player.id)}
-                className="px-3.5 py-2 min-h-[40px] rounded-xl border font-bold text-xs sm:text-sm transition-colors disabled:opacity-45 flex items-center gap-1.5"
+                className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 min-h-[40px] rounded-xl border font-bold text-[11px] sm:text-sm leading-tight text-center transition-colors disabled:opacity-45 inline-flex items-center justify-center gap-1 sm:gap-1.5"
                 style={{
                   backgroundColor: canAffordInterview
                     ? THEME.goldSoft
@@ -4264,7 +4460,7 @@ export function PlayerAlmanacModal({
                     : THEME.borderHairline,
                   color: canAffordInterview ? THEME.gold : THEME.inkMuted,
                 }}>
-                <Star size={14} />
+                <Star size={13} className="shrink-0" />
                 <span>
                   {canAffordInterview
                     ? `Interview (${interviewCostLabel})`
@@ -4280,7 +4476,7 @@ export function PlayerAlmanacModal({
                 onDraftProspect(player.id);
                 onClose();
               }}
-              className="px-3.5 py-2 min-h-[40px] rounded-xl font-bold text-xs sm:text-sm"
+              className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 min-h-[40px] rounded-xl font-bold text-[11px] sm:text-sm leading-tight text-center inline-flex items-center justify-center"
               style={{backgroundColor: THEME.emerald, color: '#0A1118'}}>
               Draft {player.name}
             </button>
@@ -4295,10 +4491,10 @@ export function PlayerAlmanacModal({
                 onClose();
                 onCallUp(player);
               }}
-              className="px-3.5 py-2 min-h-[40px] rounded-xl font-bold text-xs sm:text-sm flex items-center gap-1.5 hover:opacity-95 active:scale-95 transition-all"
+              className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 min-h-[40px] rounded-xl font-bold text-[11px] sm:text-sm leading-tight text-center inline-flex items-center justify-center gap-1 sm:gap-1.5 hover:opacity-95 active:scale-95 transition-all"
               style={{backgroundColor: THEME.emerald, color: '#0A1118'}}>
-              <Sparkles size={14} />
-              ↑ Call Up to Pro
+              <Sparkles size={13} className="shrink-0" />
+              <span>↑ Call Up to Pro</span>
             </button>
           )}
 
@@ -4311,7 +4507,7 @@ export function PlayerAlmanacModal({
                 type="button"
                 data-testid="player-card-trade-block-btn"
                 onClick={() => onToggleTradeBlock(player)}
-                className="px-3 py-2 min-h-[40px] rounded-xl border font-bold text-xs sm:text-sm transition-colors flex items-center gap-1.5"
+                className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3 py-1.5 sm:py-2 min-h-[40px] rounded-xl border font-bold text-[11px] sm:text-sm leading-tight text-center transition-colors inline-flex items-center justify-center gap-1 sm:gap-1.5"
                 style={{
                   backgroundColor: player.onTradeBlock
                     ? THEME.goldSoft
@@ -4334,13 +4530,13 @@ export function PlayerAlmanacModal({
                 onClose();
                 onSendDown(player);
               }}
-              className="px-3 py-2 min-h-[40px] rounded-xl border font-bold text-xs sm:text-sm hover:bg-[#1C2C3D] flex items-center gap-1.5"
+              className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3 py-1.5 sm:py-2 min-h-[40px] rounded-xl border font-bold text-[11px] sm:text-sm leading-tight text-center hover:bg-[#1C2C3D] inline-flex items-center justify-center gap-1 sm:gap-1.5"
               style={{
                 backgroundColor: THEME.surfaceRecessed,
                 borderColor: THEME.borderStrong,
                 color: THEME.inkPrimary,
               }}>
-              ↓ Send Down
+              <span>↓ Send Down</span>
             </button>
           )}
 
@@ -4355,7 +4551,7 @@ export function PlayerAlmanacModal({
                 onClose();
                 onTradeFor(player, team.id);
               }}
-              className="px-3.5 py-2 min-h-[40px] rounded-xl font-bold text-xs sm:text-sm transition-colors disabled:opacity-55 disabled:cursor-not-allowed flex items-center gap-1.5"
+              className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 min-h-[40px] rounded-xl font-bold text-[11px] sm:text-sm leading-tight text-center transition-colors disabled:opacity-55 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1 sm:gap-1.5"
               style={{
                 backgroundColor: tradeUnavailable
                   ? THEME.crimsonSoft
@@ -4367,7 +4563,7 @@ export function PlayerAlmanacModal({
               }}>
               {tradeUnavailable ? (
                 <>
-                  <Clock size={14} />
+                  <Clock size={13} className="shrink-0" />
                   <span>{tradeUnavailableLabel}</span>
                 </>
               ) : (
@@ -4389,7 +4585,7 @@ export function PlayerAlmanacModal({
                   onClose();
                   onNegotiate(player.id, isFreeAgent);
                 }}
-                className="px-3.5 py-2 min-h-[40px] rounded-xl font-extrabold text-xs sm:text-sm"
+                className="flex-1 sm:flex-none min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 min-h-[40px] rounded-xl font-extrabold text-[11px] sm:text-sm leading-tight text-center inline-flex items-center justify-center"
                 style={
                   !isFreeAgent && (player.contract?.yearsRemaining ?? 1) <= 0
                     ? {backgroundColor: THEME.gold, color: '#0A1118'}
@@ -4406,7 +4602,7 @@ export function PlayerAlmanacModal({
           <button
             type="button"
             onClick={onClose}
-            className="px-3.5 py-2 min-h-[40px] rounded-xl border font-bold text-xs sm:text-sm hover:bg-[#1C2C3D]"
+            className="hidden sm:inline-flex items-center justify-center px-3.5 py-2 min-h-[40px] rounded-xl border font-bold text-xs sm:text-sm hover:bg-[#1C2C3D] shrink-0"
             style={{
               backgroundColor: THEME.surfaceRecessed,
               borderColor: THEME.borderHairline,

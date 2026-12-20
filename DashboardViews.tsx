@@ -246,6 +246,33 @@ function TasksChecklistSvg({
   );
 }
 
+function DailyTasksGiftSvg({
+  size = 12,
+  color = 'currentColor',
+}: {
+  size?: number;
+  color?: string;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke={color}
+      strokeWidth="2.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="3" y="8" width="18" height="4" rx="1" />
+      <path d="M12 8v13" />
+      <path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7" />
+      <path d="M7.5 8a2.5 2.5 0 0 1 0-5C9.5 3 11 5.5 12 8c1-2.5 2.5-5 4.5-5a2.5 2.5 0 0 1 0 5" />
+    </svg>
+  );
+}
+
 export interface SeasonUtilityControlsConfig {
   unreadCount: number;
   activeTasksCount: number;
@@ -259,6 +286,8 @@ export interface SeasonUtilityControlsConfig {
   activeSaveName?: string;
   activeSlotId: SaveSlotId | null;
   lastSavedTimeLabel?: string;
+  trainingPointsBalance?: number;
+  onOpenDailyTasks?: () => void;
   onOpenInbox: () => void;
   onOpenTasks: () => void;
   onToggleMenu: () => void;
@@ -393,7 +422,7 @@ export function ClubhouseView({
   const recentOffseasonLog = season.offseasonLog ?? [];
 
   const seasonNumber = (season.seasonHistory?.length ?? 0) + 1;
-  const seasonNumLabel = `SEASON ${String(seasonNumber).padStart(2, '0')}`;
+  const seasonNumPadded = String(seasonNumber).padStart(2, '0');
   const phaseUpperLabel = isOffseason
     ? `OFF-SEASON · WK ${offseasonWeek}/${OFFSEASON_TOTAL_WEEKS}`
     : season.phase === 'COMPLETED'
@@ -456,7 +485,6 @@ export function ClubhouseView({
       : peekNextStarter(homeClub)
     : null;
 
-  const payroll = userTeam ? getTeamPayroll(userTeam) : 0;
   const dilemmaState = season.dilemmaState;
   const dilemmaHistory = dilemmaState?.history ?? [];
   const pendingFollowUpsCount = dilemmaState?.pendingFollowUps?.length ?? 0;
@@ -540,7 +568,7 @@ export function ClubhouseView({
             </button>
           </div>
 
-          {/* Compact TASKS Button Directly Below Notification Bell + Hamburger Pair */}
+          {/* Compact INBOX Button Directly Below Notification Bell + Hamburger Pair */}
           <button
             type="button"
             data-testid="header-tasks-button"
@@ -548,9 +576,9 @@ export function ClubhouseView({
               seasonControls.onCloseMenu();
               seasonControls.onOpenTasks();
             }}
-            aria-label={`Open Tasks (${seasonControls.activeTasksCount} pending)`}
-            title={`Tasks (${seasonControls.activeTasksCount} pending)`}
-            className="w-[90px] min-h-[30px] px-2 py-1 rounded-xl bg-[#121C27]/90 backdrop-blur-md border hover:bg-[#1A2838] active:scale-[0.98] text-[#F3F7FB] flex items-center justify-between gap-1 transition-colors shadow-lg shrink-0"
+            aria-label="Open Inbox"
+            title="Open Inbox"
+            className="w-[90px] h-[30px] box-border leading-none px-2 rounded-xl bg-[#121C27]/90 backdrop-blur-md border hover:bg-[#1A2838] active:scale-[0.98] text-[#F3F7FB] inline-flex items-center justify-center gap-1 transition-colors shadow-lg shrink-0"
             style={{
               borderColor:
                 (seasonControls.urgentTasksCount ?? 0) > 0
@@ -571,26 +599,8 @@ export function ClubhouseView({
                 }
               />
               <span className="text-[9.5px] font-mono font-extrabold uppercase tracking-wide leading-none">
-                TASKS
+                INBOX
               </span>
-            </span>
-            <span
-              data-testid="header-tasks-count-badge"
-              className="min-w-[18px] h-[16px] px-1 rounded-full text-[9.5px] font-mono font-extrabold leading-none tabular-nums flex items-center justify-center shrink-0"
-              style={
-                seasonControls.activeTasksCount > 0
-                  ? {
-                      backgroundColor: THEME.gold,
-                      color: '#0A1118',
-                    }
-                  : {
-                      backgroundColor: THEME.surfaceRecessed,
-                      color: THEME.inkMuted,
-                    }
-              }>
-              {seasonControls.activeTasksCount > 99
-                ? '99+'
-                : seasonControls.activeTasksCount}
             </span>
           </button>
 
@@ -780,7 +790,7 @@ export function ClubhouseView({
       <section
         className="lg:col-span-6 flex flex-col gap-2 min-w-0"
         data-testid="clubhouse-hero-section">
-        <div className="flex flex-wrap items-center justify-between gap-1.5 min-h-[74px] pr-[98px] lg:pr-0 lg:items-end lg:pb-0.5">
+        <div className="flex flex-wrap items-end content-end justify-between gap-1.5 min-h-[74px] pr-[98px] lg:pr-0 min-w-0">
             <div className="w-full sm:w-auto min-w-0 flex flex-col justify-center">
               <div
                 className="text-[9.5px] sm:text-[10px] font-mono font-semibold uppercase tracking-wider sm:tracking-widest"
@@ -799,44 +809,50 @@ export function ClubhouseView({
               </h1>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {userTeam && (
-                <div
-                  className="px-2 py-1 rounded-lg border font-mono text-[10px] sm:text-[11px] font-semibold tabular-nums flex items-center gap-1.5"
-                  style={{
-                    backgroundColor: THEME.cardBg,
-                    borderColor: THEME.borderHairline,
-                    color: THEME.inkSecondary,
-                  }}>
-                  <span>
-                    CASH{' '}
-                    <strong style={{color: THEME.emerald}}>
-                      {formatCreditsM(userTeam.finances.cashReserve)}
-                    </strong>
-                  </span>
-                  <span className="hidden sm:inline opacity-40">|</span>
-                  <span className="hidden sm:inline">
-                    PAY{' '}
-                    <strong style={{color: THEME.inkPrimary}}>
-                      {payroll.toFixed(1)}/{userTeam.finances.salaryBudget}M CR
-                    </strong>
-                  </span>
-                </div>
-              )}
+            <div className="flex flex-nowrap items-center gap-1 min-w-0 max-w-full">
+              {seasonControls &&
+                (() => {
+                  const tpBalance = seasonControls.trainingPointsBalance ?? 0;
+                  return (
+                    <button
+                      type="button"
+                      data-testid="header-daily-tasks-button"
+                      onClick={() => {
+                        seasonControls.onCloseMenu();
+                        seasonControls.onOpenDailyTasks?.();
+                      }}
+                      aria-label="Daily Tasks"
+                      title="Daily Tasks"
+                      className="h-[30px] box-border leading-none px-1 min-[390px]:px-2 sm:px-2.5 rounded-lg border font-mono text-[9.5px] min-[390px]:text-[10px] sm:text-[11px] font-bold uppercase tracking-normal sm:tracking-wider tabular-nums inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 transition-colors hover:bg-[#1A2838] active:scale-[0.98]"
+                      style={{
+                        backgroundColor: THEME.cardBg,
+                        borderColor: THEME.borderHairline,
+                        color: THEME.inkPrimary,
+                      }}>
+                      <DailyTasksGiftSvg size={11} color={THEME.gold} />
+                      <span className="whitespace-nowrap">DAILY TASKS</span>
+                      <span
+                        className="hidden sm:inline font-semibold whitespace-nowrap"
+                        style={{color: THEME.gold}}>
+                        {tpBalance.toLocaleString('en-US')} TP
+                      </span>
+                    </button>
+                  );
+                })()}
 
               <div
-                className="px-2.5 py-1 rounded-lg border font-mono text-[10px] sm:text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5"
+                className="h-[30px] box-border leading-none px-2.5 rounded-lg border font-mono text-[10px] sm:text-[11px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: THEME.emeraldSoft,
                   borderColor: THEME.emeraldBorder,
                   color: THEME.emerald,
                 }}>
                 <span
-                  className="w-1.5 h-1.5 rounded-full"
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{backgroundColor: THEME.emerald}}
                 />
-                <span>
-                  {seasonNumLabel} · {season.year}
+                <span className="whitespace-nowrap">
+                  SEASON {seasonNumPadded} · {season.year}
                 </span>
               </div>
             </div>
@@ -1392,8 +1408,7 @@ export function ClubhouseView({
                   {season.year} Season Concluded
                 </div>
                 <p className="text-xs" style={{color: THEME.inkSecondary}}>
-                  Review your season summary, check expiring staff contracts, or
-                  advance to {season.year + 1}.
+                  Review your season summary or advance to {season.year + 1}.
                 </p>
               </div>
             ) : isActiveDraftDay ? (

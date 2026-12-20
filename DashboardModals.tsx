@@ -1,6 +1,5 @@
 import {
   Activity,
-  Clock,
   HelpCircle,
   Home,
   Play,
@@ -63,11 +62,7 @@ import {
   INITIAL_GM_SALARY_CR,
   INITIAL_GM_YEARS,
 } from '../gmCareerEngine';
-import {
-  createNeutralStaff,
-  getExpiredUserStaff,
-  getVacantUserStaff,
-} from '../staffEngine';
+import {createNeutralStaff} from '../staffEngine';
 import {HexClubCrest, SquareClubBadge} from './ClubBadges';
 import {GMContractOffersPanel} from './GMContractOffersPanel';
 import {PlayerPortrait} from './PlayerPortrait';
@@ -2295,17 +2290,19 @@ export function HowToPlayModal({onClose}: {onClose: () => void}) {
             </p>
             <p>
               <strong style={{color: THEME.inkPrimary}}>
-                4. Front Office &amp; Staff, Training &amp; Contracts:
+                4. Front Office &amp; Staff Training Points (TP):
               </strong>{' '}
-              Hire, inspect Almanac profiles, and train your 5 key staff roles (
-              <strong>Manager</strong>, <strong>Hitting Coach</strong>,{' '}
+              Complete <strong>Daily Tasks</strong> in the Clubhouse to earn{' '}
+              <strong>Training Points (TP)</strong>. Upgrade your 5 key staff
+              roles (<strong>Manager</strong>, <strong>Hitting Coach</strong>,{' '}
               <strong>Pitching Coach</strong>,{' '}
               <strong>Head Medical Trainer</strong>,{' '}
-              <strong>Head Scout</strong>) via <strong>Invest / Upgrade</strong>{' '}
-              to boost grades up to 100 (raising their future contract ask). At
-              season&apos;s end, negotiate extensions for expiring staff or let
-              them walk before continuing into the next season — strictly in{' '}
-              <strong>Franchise Credits (CR)</strong>.
+              <strong>Head Scout</strong>) across <strong>Levels 1–5</strong>,
+              hire replacements from the Staff Market, or refresh role
+              candidates with TP. Staff upgrades, hires, and market refreshes
+              use TP only;{' '}
+              <strong>Franchise Credits (CR)</strong> are strictly for players,
+              ballpark upgrades, and interviews.
             </p>
             <p>
               <strong style={{color: THEME.inkPrimary}}>
@@ -2388,7 +2385,6 @@ export function SeasonFinaleModal({
   onHonorContractAndAdvance,
   onAcceptGMOfferAndAdvance,
   onReturnToSeasonSelector,
-  onReviewExpiringStaff,
   onOpenHistory,
   onOpenMvpPanel,
   onOpenGMProfile,
@@ -2401,7 +2397,6 @@ export function SeasonFinaleModal({
   onHonorContractAndAdvance?: () => void;
   onAcceptGMOfferAndAdvance?: (offerId: string) => void;
   onReturnToSeasonSelector?: () => void;
-  onReviewExpiringStaff?: () => void;
   onOpenHistory?: () => void;
   onOpenMvpPanel?: () => void;
   onOpenGMProfile?: () => void;
@@ -2439,9 +2434,6 @@ export function SeasonFinaleModal({
     latestArchive?.champion.teamId ?? season.postseason?.championTeamId;
   const isChamp = champId === userTeam.id;
   const champTeam = champId ? season.teams[champId] : null;
-  const expiredStaff = getExpiredUserStaff(season);
-  const vacantStaff = getVacantUserStaff(season);
-  const staffAttentionCount = expiredStaff.length + vacantStaff.length;
 
   const topBatter = [...userTeam.roster]
     .filter((p) => p.role === 'STARTER' || p.role === 'BENCH')
@@ -2710,30 +2702,6 @@ export function SeasonFinaleModal({
               </div>
             )}
           </div>
-
-          {staffAttentionCount > 0 && onReviewExpiringStaff && (
-            <div
-              className="w-full rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-left text-xs"
-              style={{
-                backgroundColor: THEME.crimsonSoft,
-                borderColor: THEME.crimsonBorder,
-                color: THEME.crimson,
-              }}>
-              <span className="font-bold flex items-center gap-1.5">
-                <Clock size={14} className="shrink-0" />
-                {expiredStaff.length > 0
-                  ? `${expiredStaff.length} Staff ${expiredStaff.length === 1 ? 'Contract Expired' : 'Contracts Expired'}`
-                  : `${vacantStaff.length} Vacant Staff Role`}
-              </span>
-              <button
-                type="button"
-                onClick={onReviewExpiringStaff}
-                className="px-2.5 py-1 min-h-[34px] rounded-lg font-bold text-[11px] text-white"
-                style={{backgroundColor: '#DC2626'}}>
-                Review Contracts →
-              </button>
-            </div>
-          )}
 
           {/* GM Career Perception Update & Off-Season Rival Contract Offers */}
           {gm && (

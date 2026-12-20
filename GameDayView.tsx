@@ -24,6 +24,7 @@ import type {
   FatigueStatus,
   LiveBatterLine,
   LiveGameState,
+  LivePitcherLine,
   PlayByPlayEntry,
   Player,
   ScheduledGame,
@@ -37,6 +38,7 @@ import {
   resolveTeamPalette,
   THEME,
 } from '../constants';
+import {ENABLE_CAREER_MILESTONE_STORIES} from '../careerMilestoneEngine';
 import {
   computeLiveBatterAvg,
   computeLivePitcherEra,
@@ -44,6 +46,7 @@ import {
   resolveLiveGameAttendance,
 } from '../liveGameEngine';
 import {
+  computeDynamicStadiumViewBox,
   FIELD_VIEWBOX_HEIGHT,
   FIELD_VIEWBOX_WIDTH,
   FIRST_BASE_PT,
@@ -61,8 +64,9 @@ import {
   PITCHER_MOUND_PT,
   RIGHT_FOUL_POLE_PT,
   SECOND_BASE_PT,
-  STADIUM_VIEWBOX,
+  STADIUM_VIEWBOX_HEIGHT,
   STADIUM_VIEWBOX_MIN_Y,
+  STADIUM_VIEWBOX_SAFE_WIDTH,
   THIRD_BASE_PT,
   WARNING_TRACK_PATH_D,
 } from '../utils/ballparkFieldGeometry';
@@ -242,6 +246,20 @@ const BIG_MOMENT_THEME: Record<
     stripeColor: '#10B981',
     hintColor: '#6EE7B7',
     hintBorder: 'rgba(110, 231, 183, 0.4)',
+  },
+  MILESTONE: {
+    cardBg:
+      'linear-gradient(145deg, rgba(58, 38, 6, 0.98) 0%, rgba(18, 28, 39, 0.98) 52%, rgba(66, 42, 7, 0.98) 100%)',
+    borderColor: THEME.gold,
+    comicShadow:
+      '5px 5px 0px #B45309, 0 14px 36px rgba(0, 0, 0, 0.78), 0 0 36px rgba(245, 158, 11, 0.52)',
+    ribbonBg: 'linear-gradient(90deg, #FDE68A 0%, #F59E0B 100%)',
+    ribbonText: '#1A0F02',
+    headlineColor: '#FEF3C7',
+    headlineShadow: '0 3px 0 #451A03, 0 0 18px rgba(245, 158, 11, 0.58)',
+    stripeColor: THEME.gold,
+    hintColor: '#FDE68A',
+    hintBorder: 'rgba(245, 158, 11, 0.48)',
   },
   GRAND_SLAM: {
     cardBg:
@@ -446,16 +464,240 @@ function BigMomentPopupOverlay({
 }
 
 // ============================================================================
+// LIVE MILESTONE & STREAK STORYLINE PILL RESOLVER (NARRATIVE-ONLY)
+// ============================================================================
+
+const STORYLINE_GP_MARKS: readonly number[] = [100, 250, 500, 750, 1000];
+const STORYLINE_MAX_CHARS = 58;
+
+interface LiveMatchupStoryline {
+  kind: 'MILESTONE' | 'HIT_STREAK' | 'GP_STREAK';
+  text: string;
+  fullText: string;
+  color: string;
+}
+
+function getStorylinePlayerLastName(
+  player: {name: string; shortName: string},
+): string {
+  const parts = (player.name || '').trim().split(/\s+/);
+  if (parts.length >= 2) return parts[parts.length - 1];
+  return (player.shortName || player.name || 'Player').trim();
+}
+
+function truncateStorylineText(text: string, maxChars = STORYLINE_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function computeLiveMatchupStoryline(
+  live: LiveGameState,
+  currentBatter: LiveBatterLine | undefined,
+  activePitcher: LivePitcherLine | undefined,
+): LiveMatchupStoryline | null {
+  if (
+    !ENABLE_CAREER_MILESTONE_STORIES ||
+    live.isComplete ||
+    live.isAllStar ||
+    live.isPostseason
+  ) {
+    return null;
+  }
+
+  type MilestoneCandidate = {
+    remaining: number;
+    isBatter: boolean;
+    fullText: string;
+  };
+  const milestoneCandidates: MilestoneCandidate[] = [];
+
+  if (currentBatter?.milestoneWatch?.items?.length) {
+    const lastName = getStorylinePlayerLastName(currentBatter);
+    for (const item of currentBatter.milestoneWatch.items) {
+      if (item.stat !== 'HR' && item.stat !== 'H' && item.stat !== 'RBI') {
+        continue;
+      }
+      const base = currentBatter.milestoneWatch.baseline[item.stat];
+      if (typeof base !== 'number' || !Number.isFinite(base)) continue;
+      const liveStat =
+        item.stat === 'HR'
+          ? currentBatter.hr
+          : item.stat === 'H'
+            ? currentBatter.h
+            : currentBatter.rbi;
+      const remaining = item.mark - (base + liveStat);
+      if (remaining > 0) {
+        milestoneCandidates.push({
+          remaining,
+          isBatter: true,
+          fullText: `${lastName}: Needs ${remaining} ${item.stat} for ${item.mark.toLocaleString('en-US')} career`,
+        });
+      }
+    }
+  }
+
+  if (activePitcher?.milestoneWatch?.items?.length) {
+    const lastName = getStorylinePlayerLastName(activePitcher);
+    for (const item of activePitcher.milestoneWatch.items) {
+      if (item.stat !== 'SO' && item.stat !== 'W' && item.stat !== 'SV') {
+        continue;
+      }
+      const base = activePitcher.milestoneWatch.baseline[item.stat];
+      if (typeof base !== 'number' || !Number.isFinite(base)) continue;
+      const liveStat = item.stat === 'SO' ? activePitcher.so : 0;
+      const remaining = item.mark - (base + liveStat);
+      if (remaining > 0) {
+        milestoneCandidates.push({
+          remaining,
+          isBatter: false,
+          fullText: `${lastName}: Needs ${remaining} ${item.stat} for ${item.mark.toLocaleString('en-US')} career`,
+        });
+      }
+    }
+  }
+
+  milestoneCandidates.sort(
+    (a, b) =>
+      a.remaining - b.remaining || (b.isBatter ? 1 : 0) - (a.isBatter ? 1 : 0),
+  );
+
+  // Priority 1: Milestone needing 1–3 more
+  const urgentMilestone = milestoneCandidates.find(
+    (c) => c.remaining >= 1 && c.remaining <= 3,
+  );
+  if (urgentMilestone) {
+    return {
+      kind: 'MILESTONE',
+      fullText: urgentMilestone.fullText,
+      text: truncateStorylineText(urgentMilestone.fullText),
+      color: THEME.gold,
+    };
+  }
+
+  // Priority 2: Hit streak (>= 10 games, current batter)
+  const baseHitStreak = currentBatter?.milestoneWatch?.baseline.hitStreak;
+  if (
+    currentBatter &&
+    typeof baseHitStreak === 'number' &&
+    Number.isFinite(baseHitStreak) &&
+    baseHitStreak >= 10
+  ) {
+    const lastName = getStorylinePlayerLastName(currentBatter);
+    const fullText =
+      currentBatter.h >= 1
+        ? `${lastName}: Hit streak extended to ${baseHitStreak + 1}`
+        : `${lastName}: Hit streak on the line: ${baseHitStreak} games`;
+    return {
+      kind: 'HIT_STREAK',
+      fullText,
+      text: truncateStorylineText(fullText),
+      color: THEME.emerald,
+    };
+  }
+
+  // Priority 3: Games-played streak within 5 of 100/250/500/750/1000
+  const checkGpStreak = (
+    p: {name: string; shortName: string; milestoneWatch?: LiveBatterLine['milestoneWatch']} | undefined,
+  ): LiveMatchupStoryline | null => {
+    const baseGp = p?.milestoneWatch?.baseline.gamesPlayedStreak;
+    if (!p || typeof baseGp !== 'number' || !Number.isFinite(baseGp)) {
+      return null;
+    }
+    const gpNow = baseGp + 1;
+    const withinRange = STORYLINE_GP_MARKS.some(
+      (m) => m - gpNow >= 0 && m - gpNow <= 5,
+    );
+    if (!withinRange) return null;
+    const lastName = getStorylinePlayerLastName(p);
+    const fullText = `${lastName}: Games-played streak: ${gpNow.toLocaleString('en-US')}`;
+    return {
+      kind: 'GP_STREAK',
+      fullText,
+      text: truncateStorylineText(fullText),
+      color: THEME.infoText,
+    };
+  };
+
+  const batterGp = checkGpStreak(currentBatter);
+  if (batterGp) return batterGp;
+  const pitcherGp = checkGpStreak(activePitcher);
+  if (pitcherGp) return pitcherGp;
+
+  // Priority 4 (fallback): Tier-1 approaching milestone with remaining > 3
+  if (milestoneCandidates.length > 0) {
+    const best = milestoneCandidates[0];
+    return {
+      kind: 'MILESTONE',
+      fullText: best.fullText,
+      text: truncateStorylineText(best.fullText),
+      color: THEME.gold,
+    };
+  }
+
+  return null;
+}
+
+// ============================================================================
 // OVERHEAD 2D BASEBALL FIELD SVG
 // ============================================================================
 
 function OverheadBaseballFieldSvg({
   live,
   season,
+  onFieldCardMaxHeightChange,
 }: {
   live: LiveGameState;
   season: SeasonState;
+  onFieldCardMaxHeightChange?: (maxHeightPx: number | undefined) => void;
 }) {
+  const [svgStageEl, setSvgStageEl] = useState<HTMLDivElement | null>(null);
+  const [lastPlayBannerEl, setLastPlayBannerEl] =
+    useState<HTMLDivElement | null>(null);
+  const [stageSize, setStageSize] = useState<{width: number; height: number}>({
+    width: 0,
+    height: 0,
+  });
+
+  useEffect(() => {
+    if (!svgStageEl) {
+      onFieldCardMaxHeightChange?.(undefined);
+      return;
+    }
+    const measure = () => {
+      const w = Math.round(svgStageEl.clientWidth);
+      const h = Math.round(svgStageEl.clientHeight);
+      setStageSize((prev) =>
+        prev.width === w && prev.height === h ? prev : {width: w, height: h},
+      );
+      if (w > 0 && lastPlayBannerEl) {
+        const bannerH = Math.round(lastPlayBannerEl.offsetHeight);
+        if (bannerH > 0) {
+          const maxSvgH = Math.round(
+            w * (STADIUM_VIEWBOX_HEIGHT / STADIUM_VIEWBOX_SAFE_WIDTH),
+          );
+          onFieldCardMaxHeightChange?.(maxSvgH + bannerH + 2);
+        }
+      }
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(svgStageEl);
+      if (lastPlayBannerEl) ro.observe(lastPlayBannerEl);
+    }
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [svgStageEl, lastPlayBannerEl, onFieldCardMaxHeightChange]);
+
+  const dynamicVb = useMemo(
+    () => computeDynamicStadiumViewBox(stageSize.width, stageSize.height),
+    [stageSize.width, stageSize.height],
+  );
+
   const fieldingColor = live.isTop
     ? live.homeTeam.primaryColor
     : live.awayTeam.primaryColor;
@@ -469,17 +711,16 @@ function OverheadBaseballFieldSvg({
   const batLines = live.isTop ? live.awayBatLines : live.homeBatLines;
   const batIdx = live.isTop ? live.awayBatIdx : live.homeBatIdx;
   const currentBatter = batLines[batIdx % batLines.length];
-  const battingTeamId = live.isTop ? live.awayTeam.id : live.homeTeam.id;
-  const currentBatterLiveAvg = computeLiveBatterAvg(
-    currentBatter,
-    live,
-    season,
-    battingTeamId,
-  );
 
   const homePalette = useMemo(
     () => resolveTeamPalette(live.homeTeam),
     [live.homeTeam],
+  );
+
+  const storyline = computeLiveMatchupStoryline(
+    live,
+    currentBatter,
+    activePitcher,
   );
 
   const attendanceInfo = useMemo(
@@ -504,12 +745,20 @@ function OverheadBaseballFieldSvg({
   const hz = live.lastHitZone;
   const fieldDef = live.isTop ? live.homeDefense : live.awayDefense;
 
-  // Shared field coordinates (Home at 230, 342; enclosed by 540x502 multi-deck stadium bowl)
+  // Shared field coordinates (Home at 230, 342; enclosed by 508x521 multi-deck stadium bowl)
   const fielders = GAME_DAY_FIELDER_COORDS;
   const homePt = HOME_PLATE_PT;
   const firstPt = FIRST_BASE_PT;
   const secondPt = SECOND_BASE_PT;
   const thirdPt = THIRD_BASE_PT;
+
+  // Top HUD pill horizontal alignment tracks dynamic viewBox bounds (>= 4 units inset per side)
+  const topPillInsetX = 4;
+  const attPillX = dynamicVb.minX + topPillInsetX;
+  const defPillWidth = 112;
+  const defPillX =
+    dynamicVb.minX + dynamicVb.width - defPillWidth - topPillInsetX;
+  const storylinePillWidth = Math.max(0, dynamicVb.width - topPillInsetX * 2);
 
   const trajectoryColor =
     hz?.kind === 'homer'
@@ -521,10 +770,13 @@ function OverheadBaseballFieldSvg({
           : '#FFFFFF';
 
   return (
-    <div className="relative flex-1 min-h-0 w-full h-full flex flex-col overflow-hidden rounded-lg border border-[#223142] bg-[#0D1620]">
-      <div className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
+    <div className="relative flex-1 min-h-0 w-full flex flex-col overflow-hidden">
+      <div
+        ref={setSvgStageEl}
+        data-testid="gameday-svg-stage"
+        className="relative flex-1 min-h-0 w-full m-0 flex items-center justify-center overflow-hidden">
       <svg
-        viewBox={STADIUM_VIEWBOX}
+        viewBox={dynamicVb.viewBox}
         preserveAspectRatio="xMidYMid meet"
         className="w-full h-full max-w-full max-h-full block select-none"
         role="img"
@@ -1036,6 +1288,38 @@ function OverheadBaseballFieldSvg({
           </g>
         )}
 
+        {/* Live Milestone / Streak Storyline Pill (4 units below MIN_Y=-58 and 4 units above ATT/DEF at y=-32; hidden in short landscape) */}
+        {storyline && (
+          <g
+            data-testid="gameday-milestone-storyline-pill"
+            data-storyline-kind={storyline.kind}
+            transform={`translate(${attPillX}, -54)`}
+            className="[@media(max-height:450px)]:hidden">
+            <title>{storyline.fullText}</title>
+            <rect
+              x="0"
+              y="0"
+              width={storylinePillWidth}
+              height="18"
+              rx="5"
+              fill="#121C27"
+              fillOpacity={0.94}
+              stroke={storyline.color}
+              strokeWidth={1.2}
+            />
+            <text
+              x={storylinePillWidth / 2}
+              y="12.2"
+              textAnchor="middle"
+              fill={storyline.color}
+              fontSize="9"
+              fontWeight={700}
+              fontFamily="monospace">
+              {storyline.text}
+            </text>
+          </g>
+        )}
+
         {/* Live Stadium Attendance Pill (Top-Left Exterior Corner — Symmetrical to DEF Pill, Zero Stand Overlap) */}
         {(() => {
           const attPct = attendanceInfo.attendancePct;
@@ -1061,7 +1345,7 @@ function OverheadBaseballFieldSvg({
               data-attendance-pct={attPct}
               data-attendance-count={attendanceInfo.attendance}
               data-stadium-capacity={attendanceInfo.stadiumCapacity}
-              transform="translate(-34, -32)">
+              transform={`translate(${attPillX}, -32)`}>
               <title>
                 {`Attendance: ${attendanceInfo.attendance.toLocaleString('en-US')} / ${attendanceInfo.stadiumCapacity.toLocaleString('en-US')} (${attPct}%)`}
               </title>
@@ -1092,11 +1376,11 @@ function OverheadBaseballFieldSvg({
 
         {/* Live Team Effective Defense Tag (Top-Right Exterior Corner — Zero Stand Overlap) */}
         {fieldDef && (
-          <g transform="translate(382, -32)">
+          <g transform={`translate(${defPillX}, -32)`}>
             <rect
               x="0"
               y="0"
-              width="112"
+              width={defPillWidth}
               height="21"
               rx="5.5"
               fill="#121C27"
@@ -1105,7 +1389,7 @@ function OverheadBaseballFieldSvg({
               strokeWidth="1.2"
             />
             <text
-              x="56"
+              x={defPillWidth / 2}
               y="13.8"
               textAnchor="middle"
               fill={fieldDef.penalizedCount > 0 ? '#FCA5A5' : '#86EFAC'}
@@ -1119,90 +1403,14 @@ function OverheadBaseballFieldSvg({
             </text>
           </g>
         )}
-
-        {/* Active Batter Marker (Bottom-Right Exterior Corner — Zero Stand Overlap) */}
-        {!live.isComplete && currentBatter && (
-          <g transform="translate(342, 431)">
-            <rect
-              x="0"
-              y="0"
-              width="152"
-              height="27"
-              rx="5.5"
-              fill="#FFFFFF"
-              fillOpacity="0.96"
-              stroke={battingColor}
-              strokeWidth="1.6"
-            />
-            <text
-              x="8"
-              y="11.5"
-              fill="#181C20"
-              fontSize="9.4"
-              fontWeight="700"
-              fontFamily="sans-serif">
-              AB: {currentBatter.shortName.slice(0, 13)}
-            </text>
-            <text
-              x="8"
-              y="22"
-              fill="#4F5760"
-              fontSize="8.2"
-              fontWeight="600"
-              fontFamily="monospace">
-              {currentBatter.bats}HB · {currentBatter.h}-{currentBatter.ab} · {currentBatterLiveAvg}
-            </text>
-          </g>
-        )}
-
-        {/* Active Pitcher Pill (Bottom-Left Exterior Corner — Zero Stand Overlap) */}
-        {activePitcher && (
-          <g transform="translate(-34, 431)">
-            <rect
-              x="0"
-              y="0"
-              width="172"
-              height="27"
-              rx="5.5"
-              fill="#121C27"
-              fillOpacity="0.94"
-              stroke="#FFFFFF"
-              strokeOpacity="0.38"
-              strokeWidth="1.2"
-            />
-            <text
-              x="8"
-              y="11.5"
-              fill="#FFFFFF"
-              fontSize="9.4"
-              fontWeight="700"
-              fontFamily="sans-serif">
-              P: {activePitcher.shortName.slice(0, 14)} ({activePitcher.throws})
-            </text>
-            <text
-              x="8"
-              y="22"
-              fill={
-                activePitcher.fatigueStatus === 'Exhausted'
-                  ? '#F87171'
-                  : activePitcher.fatigueStatus === 'Tiring'
-                    ? '#F5C242'
-                    : '#86EFAC'
-              }
-              fontSize="8.2"
-              fontWeight="700"
-              fontFamily="monospace">
-              {activePitcher.pitchesThrown}P · {activePitcher.fatigueStatus.toUpperCase()} · {velocityToMph(activePitcher.velocity)} MPH
-            </text>
-          </g>
-        )}
       </svg>
       </div>
 
-      {/* Sleek 1-Line Last Play Outcome Strip tucked cleanly at bottom edge inside field card */}
+      {/* Reserved Three-Line Last Play Outcome Strip flush edge-to-edge inside outer field card */}
       <div
+        ref={setLastPlayBannerEl}
         data-testid="gameday-last-play-banner"
-        className="shrink-0 px-2.5 py-1 border-t flex items-center justify-between gap-2 text-[11px] sm:text-xs font-medium leading-tight"
+        className="w-full shrink-0 px-2.5 py-1.5 [@media(max-height:450px)]:py-1 min-h-[56px] sm:min-h-[60px] [@media(max-height:450px)]:min-h-[40px] border-t flex items-center justify-between gap-2 text-[11px] sm:text-xs font-medium leading-tight"
         style={{
           backgroundColor:
             live.lastBannerTone === 'gold'
@@ -1222,10 +1430,12 @@ function OverheadBaseballFieldSvg({
                   ? THEME.crimson
                   : THEME.inkPrimary,
         }}>
-        <span className="truncate font-semibold">{live.lastBannerText}</span>
+        <span className="min-w-0 flex-1 line-clamp-3 [@media(max-height:450px)]:line-clamp-2 break-words leading-tight font-semibold">
+          {live.lastBannerText}
+        </span>
         {hz && (
           <span
-            className="shrink-0 font-mono text-[9.5px] sm:text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border leading-none"
+            className="self-center shrink-0 font-mono text-[9.5px] sm:text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border leading-none"
             style={{
               backgroundColor: THEME.surfaceRecessed,
               borderColor: THEME.borderHairline,
@@ -1282,6 +1492,7 @@ function SimulationControlsBar({
 }) {
   const isLedger = viewMode === 'PLAY_BY_PLAY';
   const activeSpeedContrast = getContrastText(badgeBg);
+  void onStepHalfInning;
 
   if (liveGame.isComplete) {
     return (
@@ -1380,173 +1591,111 @@ function SimulationControlsBar({
       data-testid={
         isLedger ? 'play-by-play-controls-row' : 'gameday-controls-row'
       }
-      className="w-full max-w-full flex flex-col gap-1">
-      {/* Row 1: Primary Live Simulation Action Pills */}
-      <div className="w-full max-w-full flex items-center justify-between sm:justify-center gap-1 sm:gap-1.5">
-        <button
-          type="button"
-          disabled={bigMomentOpen}
-          onClick={onStepPlay}
-          data-testid="gameday-next-play"
-          className="px-2 min-[390px]:px-2.5 sm:px-3.5 py-1 min-h-[32px] sm:min-h-[34px] rounded-full font-extrabold text-[10.5px] min-[390px]:text-[11px] sm:text-xs flex items-center justify-center gap-1 shadow-sm active:scale-[0.97] transition-all whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
-          style={{backgroundColor: '#EDF4FC', color: '#0A1118'}}>
+      className="w-full max-w-full flex items-center justify-between sm:justify-center gap-1 sm:gap-1.5 min-w-0">
+      <button
+        type="button"
+        disabled={bigMomentOpen}
+        onClick={onStepPlay}
+        data-testid="gameday-next-play"
+        className="px-2 sm:px-3.5 py-1 min-h-[36px] sm:min-h-[38px] [@media(max-height:450px)]:min-h-[30px] rounded-full font-extrabold text-[10.5px] sm:text-xs flex items-center justify-center gap-1 shadow-sm active:scale-[0.97] transition-all whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+        style={{backgroundColor: '#EDF4FC', color: '#0A1118'}}>
+        <Play
+          size={11}
+          fill="currentColor"
+          className="hidden min-[460px]:inline shrink-0"
+        />
+        <span>Next Play</span>
+        {!isMobile && (
+          <span className="hidden lg:inline text-[9px] font-mono px-1 py-0.5 rounded-full bg-black/15">
+            SPC
+          </span>
+        )}
+      </button>
+
+      <button
+        type="button"
+        disabled={bigMomentOpen}
+        onClick={onToggleAutoPlay}
+        data-testid="gameday-auto-play"
+        className="px-2 sm:px-3 py-1 min-h-[36px] sm:min-h-[38px] [@media(max-height:450px)]:min-h-[30px] rounded-full border font-semibold text-[10.5px] sm:text-xs flex items-center justify-center gap-1 active:scale-[0.97] transition-all whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+        style={{
+          backgroundColor: autoPlay ? THEME.emerald : THEME.surfaceRecessed,
+          color: autoPlay ? '#0A1118' : THEME.inkPrimary,
+          borderColor: autoPlay ? THEME.emerald : THEME.borderStrong,
+        }}>
+        {autoPlay ? (
+          <Pause
+            size={11}
+            className="hidden min-[460px]:inline shrink-0"
+          />
+        ) : (
           <Play
             size={11}
-            fill="currentColor"
-            className="hidden min-[430px]:inline shrink-0"
+            className="hidden min-[460px]:inline shrink-0"
           />
-          <span>Next Play</span>
-          {!isMobile && (
-            <span className="hidden lg:inline text-[9px] font-mono px-1 py-0.5 rounded-full bg-black/15">
-              SPC
-            </span>
-          )}
-        </button>
+        )}
+        <span>{autoPlay ? 'Pause' : 'Auto'}</span>
+      </button>
 
-        <button
-          type="button"
-          disabled={bigMomentOpen}
-          onClick={onStepHalfInning}
-          data-testid="gameday-half-inning"
-          className="px-1.5 min-[390px]:px-2.5 sm:px-3 py-1 min-h-[32px] sm:min-h-[34px] rounded-full border font-semibold text-[10.5px] min-[390px]:text-[11px] sm:text-xs hover:bg-[#1C2C3D] active:scale-[0.97] transition-all whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
-          style={{
-            backgroundColor: THEME.surfaceRecessed,
-            borderColor: THEME.borderStrong,
-            color: THEME.inkPrimary,
-          }}>
-          Half-Inning
-        </button>
-
-        <button
-          type="button"
-          disabled={bigMomentOpen}
-          onClick={onToggleAutoPlay}
-          data-testid="gameday-auto-play"
-          className="px-2 min-[390px]:px-2.5 sm:px-3 py-1 min-h-[32px] sm:min-h-[34px] rounded-full border font-semibold text-[10.5px] min-[390px]:text-[11px] sm:text-xs flex items-center justify-center gap-1 active:scale-[0.97] transition-all whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
-          style={{
-            backgroundColor: autoPlay ? THEME.emerald : THEME.surfaceRecessed,
-            color: autoPlay ? '#0A1118' : THEME.inkPrimary,
-            borderColor: autoPlay ? THEME.emerald : THEME.borderStrong,
-          }}>
-          {autoPlay ? (
-            <Pause
-              size={11}
-              className="hidden min-[430px]:inline shrink-0"
-            />
-          ) : (
-            <Play
-              size={11}
-              className="hidden min-[430px]:inline shrink-0"
-            />
-          )}
-          <span>{autoPlay ? 'Pause' : 'Auto'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onFinishGame}
-          data-testid="gameday-finish-game"
-          className="px-2 min-[390px]:px-2.5 sm:px-3 py-1 min-h-[32px] sm:min-h-[34px] rounded-full border font-semibold text-[10.5px] min-[390px]:text-[11px] sm:text-xs hover:bg-[#1C2C3D] active:scale-[0.97] transition-all flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
-          style={{
-            backgroundColor: THEME.surfaceRecessed,
-            borderColor: THEME.borderStrong,
-            color: THEME.inkPrimary,
-          }}>
-          <Zap
-            size={11}
-            className="hidden min-[450px]:inline shrink-0"
-          />
-          <span>Finish</span>
-        </button>
-
-        <button
-          type="button"
-          data-testid={
-            isLedger
-              ? 'gameday-field-view-button'
-              : 'gameday-play-by-play-button'
-          }
-          onClick={onToggleView}
-          className="px-2 min-[390px]:px-2.5 sm:px-3 py-1 min-h-[32px] sm:min-h-[34px] rounded-full border font-semibold text-[10.5px] min-[390px]:text-[11px] sm:text-xs hover:bg-[#1C2C3D] active:scale-[0.97] transition-all flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
-          style={{
-            backgroundColor: THEME.surfaceRecessed,
-            borderColor: isLedger ? THEME.emeraldBorder : THEME.borderStrong,
-            color: isLedger ? THEME.emerald : THEME.inkPrimary,
-          }}>
-          {isLedger ? (
-            <>
-              <ArrowLeft size={11} className="shrink-0" />
-              <span>Field View</span>
-            </>
-          ) : (
-            <>
-              <span>Play-by-Play</span>
-              {liveGame.playLog.length > 0 && (
-                <span
-                  className="hidden min-[480px]:inline-block px-1.5 py-0.5 rounded-full text-[9.5px] font-mono font-bold leading-none"
-                  style={{
-                    backgroundColor: THEME.cardBg,
-                    color: THEME.emerald,
-                  }}>
-                  {liveGame.playLog.length}
-                </span>
-              )}
-            </>
-          )}
-        </button>
+      {/* Inline 5-Pill Segmented Auto-Play Speed Selector */}
+      <div
+        role="group"
+        aria-label="Auto-Play Speed"
+        data-testid="gameday-speed-selector"
+        className="flex-1 sm:flex-none min-w-0 flex items-center p-0.5 rounded-full border"
+        style={{
+          backgroundColor: THEME.headerBg,
+          borderColor: THEME.borderHairline,
+        }}>
+        {GAME_DAY_AUTO_SPEEDS.map((spec) => {
+          const isActive = autoSpeed === spec.value;
+          const compactLabel = spec.label
+            .replace(/^0\./, '.')
+            .replace(/\.0x$/, 'x');
+          return (
+            <button
+              key={spec.label}
+              type="button"
+              data-testid={`gameday-speed-${spec.label}`}
+              aria-pressed={isActive}
+              title={`${spec.label} (${spec.paceName} pace · ${(spec.delayMs / 1000).toFixed(2)}s/play)`}
+              onClick={() => onSelectSpeed(spec.value)}
+              className="flex-1 min-w-0 min-h-[30px] sm:min-h-[32px] [@media(max-height:450px)]:min-h-[26px] px-0.5 min-[430px]:px-1.5 sm:px-2.5 rounded-full font-mono text-[9.5px] min-[400px]:text-[10px] sm:text-[11px] font-extrabold tabular-nums transition-all active:scale-[0.96] whitespace-nowrap flex items-center justify-center"
+              style={
+                isActive
+                  ? {
+                      backgroundColor: badgeBg,
+                      color: activeSpeedContrast,
+                      boxShadow: `0 0 0 1px ${accentColor}`,
+                    }
+                  : {
+                      backgroundColor: 'transparent',
+                      color: THEME.inkSecondary,
+                    }
+              }>
+              <span className="min-[400px]:hidden">{compactLabel}</span>
+              <span className="hidden min-[400px]:inline">{spec.label}</span>
+            </button>
+          );
+        })}
       </div>
 
-      {/* Row 2: Crisp 5-Pill Segmented Auto-Play Speed Selector [0.5x][0.75x][1.0x][1.5x][2.0x] */}
-      <div className="w-full flex items-center justify-center gap-1.5 min-w-0">
-        <span
-          className="hidden min-[380px]:inline text-[9.5px] font-mono font-bold uppercase tracking-wider shrink-0"
-          style={{color: THEME.inkMuted}}>
-          PACE
-        </span>
-        <div
-          role="group"
-          aria-label="Auto-Play Speed"
-          data-testid="gameday-speed-selector"
-          className="flex-1 sm:flex-none grid grid-cols-5 items-center p-0.5 rounded-full border min-w-0 max-w-full sm:max-w-[340px]"
-          style={{
-            backgroundColor: THEME.headerBg,
-            borderColor: THEME.borderHairline,
-          }}>
-          {GAME_DAY_AUTO_SPEEDS.map((spec) => {
-            const isActive = autoSpeed === spec.value;
-            return (
-              <button
-                key={spec.label}
-                type="button"
-                data-testid={`gameday-speed-${spec.label}`}
-                aria-pressed={isActive}
-                title={`${spec.label} (${spec.paceName} pace · ${(spec.delayMs / 1000).toFixed(2)}s/play)`}
-                onClick={() => onSelectSpeed(spec.value)}
-                className="min-h-[26px] sm:min-h-[28px] px-1.5 sm:px-2.5 rounded-full font-mono text-[10px] sm:text-[11px] font-extrabold tabular-nums transition-all active:scale-[0.96] whitespace-nowrap flex items-center justify-center"
-                style={
-                  isActive
-                    ? {
-                        backgroundColor: badgeBg,
-                        color: activeSpeedContrast,
-                        boxShadow: `0 0 0 1px ${accentColor}`,
-                      }
-                    : {
-                        backgroundColor: 'transparent',
-                        color: THEME.inkSecondary,
-                      }
-                }>
-                {spec.label}
-              </button>
-            );
-          })}
-        </div>
-        <span
-          data-testid="gameday-speed-pace-label"
-          className="hidden sm:inline text-[10px] font-mono font-semibold whitespace-nowrap shrink-0 min-w-[54px]"
-          style={{color: accentColor}}>
-          {getGameDaySpeedSpec(autoSpeed).paceName}
-        </span>
-      </div>
+      <button
+        type="button"
+        onClick={onFinishGame}
+        data-testid="gameday-finish-game"
+        className="px-2 sm:px-3 py-1 min-h-[36px] sm:min-h-[38px] [@media(max-height:450px)]:min-h-[30px] rounded-full border font-semibold text-[10.5px] sm:text-xs hover:bg-[#1C2C3D] active:scale-[0.97] transition-all flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+        style={{
+          backgroundColor: THEME.surfaceRecessed,
+          borderColor: THEME.borderStrong,
+          color: THEME.inkPrimary,
+        }}>
+        <Zap
+          size={11}
+          className="hidden min-[480px]:inline shrink-0"
+        />
+        <span>Finish</span>
+      </button>
     </div>
   );
 }
@@ -1601,6 +1750,9 @@ export function GameDayView({
   const [bullpenOpen, setBullpenOpen] = useState(false);
   const [audioModalOpen, setAudioModalOpen] = useState(false);
   const [showPlayByPlayView, setShowPlayByPlayView] = useState(false);
+  const [fieldCardMaxHeight, setFieldCardMaxHeight] = useState<
+    number | undefined
+  >(undefined);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const userPalette = useMemo(
@@ -2228,7 +2380,7 @@ export function GameDayView({
                           </div>
 
                           {/* Compact Stamina Bar + Workload Note */}
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
                             <div
                               className="w-16 h-1.5 rounded-full overflow-hidden shrink-0"
                               style={{backgroundColor: THEME.cardBg}}>
@@ -2241,7 +2393,7 @@ export function GameDayView({
                               />
                             </div>
                             <span
-                              className="text-[10.5px] font-mono tabular-nums truncate"
+                              className="text-[10.5px] font-mono tabular-nums break-words whitespace-normal leading-snug"
                               style={{
                                 color:
                                   isGassed
@@ -2464,7 +2616,7 @@ export function GameDayView({
           color: THEME.inkSecondary,
         }}>
         <ArrowLeft size={11} />
-        <span>Overview</span>
+        <span>Back</span>
       </button>
 
       <div className="flex items-center justify-end gap-1 min-w-0">
@@ -2588,7 +2740,7 @@ export function GameDayView({
     return (
       <div
         data-testid="gameday-play-by-play-view"
-        className="flex flex-col flex-1 min-h-0 h-full max-h-[calc(100dvh-64px)] w-full max-w-3xl mx-auto overflow-hidden gap-1 sm:gap-1.5">
+        className="flex flex-col flex-1 min-h-0 h-full max-h-full w-full max-w-3xl mx-auto overflow-hidden gap-1 sm:gap-1.5">
         {/* 1. Top Compact Action Row (Overview, Bullpen, SFX Toggle) */}
         {renderTopActionBar('play-by-play-sfx-toggle')}
 
@@ -2609,15 +2761,19 @@ export function GameDayView({
             <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
               <button
                 type="button"
-                data-testid="play-by-play-back-to-game-top"
+                data-testid={
+                  liveGame.isComplete
+                    ? 'play-by-play-back-to-game-top'
+                    : 'gameday-field-view-button'
+                }
                 onClick={handleBackToGame}
                 className="px-2.5 py-1 min-h-[30px] sm:min-h-[34px] rounded-full border font-bold text-[11px] sm:text-xs flex items-center gap-1 hover:bg-[#1C2C3D] active:scale-[0.97] transition-all whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: THEME.surfaceRecessed,
-                  borderColor: THEME.borderStrong,
-                  color: THEME.inkPrimary,
+                  borderColor: THEME.emeraldBorder,
+                  color: THEME.emerald,
                 }}>
-                <ArrowLeft size={12} />
+                <ArrowLeft size={12} className="shrink-0" />
                 <span>Field View</span>
               </button>
 
@@ -2727,7 +2883,7 @@ export function GameDayView({
 
           {/* Shared Live Simulation Controls Bar (Direct Live Play right from Play-by-Play Ledger) */}
           <div
-            className="shrink-0 px-2 sm:px-3 py-1.5 border-b"
+            className="shrink-0 px-1.5 sm:px-3 py-1 sm:py-1.5 border-b"
             style={{
               backgroundColor: THEME.cardBg,
               borderColor: THEME.borderHairline,
@@ -2897,6 +3053,19 @@ export function GameDayView({
                                   style={{color: THEME.inkPrimary}}>
                                   {entry.description}
                                 </p>
+                                {ENABLE_CAREER_MILESTONE_STORIES &&
+                                  entry.milestoneEvent && (
+                                    <span
+                                      data-testid="pbp-milestone-badge"
+                                      className="inline-block px-1.5 py-0.5 rounded border text-[10px] font-mono font-bold mr-1"
+                                      style={{
+                                        backgroundColor: THEME.goldSoft,
+                                        borderColor: THEME.goldBorder,
+                                        color: THEME.gold,
+                                      }}>
+                                      🏆 {entry.milestoneEvent.label}
+                                    </span>
+                                  )}
                                 {entry.crowdReactionTag && (
                                   <span
                                     data-testid={`crowd-reaction-${entry.crowdReaction ?? 'tag'}`}
@@ -3030,7 +3199,7 @@ export function GameDayView({
   return (
     <div
       data-testid="gameday-field-cockpit"
-      className="flex flex-col flex-1 min-h-0 h-full max-h-[calc(100dvh-64px)] w-full max-w-3xl mx-auto overflow-hidden gap-1 sm:gap-1.5">
+      className="flex flex-col flex-1 min-h-0 h-full max-h-full w-full max-w-3xl mx-auto gap-1 sm:gap-1.5">
       {/* 1A. RAZOR-COMPACT TOP ACTION PILLS (FLUSH AT TOP OF VIEWPORT) */}
       {renderTopActionBar('gameday-sfx-toggle')}
 
@@ -3044,11 +3213,11 @@ export function GameDayView({
             : THEME.borderHairline,
         }}>
         <div
-          className="flex items-center justify-between gap-1.5 pb-1 border-b"
+          className="flex items-center justify-between gap-1.5 pb-1 border-b min-w-0"
           style={{borderColor: THEME.borderHairline}}>
           {/* Away vs Home Compact Headline Score */}
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-            <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 sm:gap-2 min-w-0 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
               <span
                 className="w-2 h-4 rounded-sm shrink-0"
                 style={{backgroundColor: liveGame.awayTeam.primaryColor}}
@@ -3057,7 +3226,7 @@ export function GameDayView({
                 {liveGame.awayTeam.code}
               </span>
               <span
-                className="text-[9.5px] font-mono leading-none hidden min-[375px]:inline"
+                className="text-[9.5px] font-mono leading-none hidden min-[500px]:inline"
                 style={{color: THEME.inkMuted}}>
                 {!liveGame.isAllStar
                   ? `${liveGame.awayTeam.wins}-${liveGame.awayTeam.losses}`
@@ -3076,12 +3245,12 @@ export function GameDayView({
             </div>
 
             <span
-              className="text-[10px] font-mono font-bold"
+              className="text-[10px] font-mono font-bold shrink-0"
               style={{color: THEME.inkMuted}}>
               @
             </span>
 
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
               <span
                 className="text-base sm:text-lg font-mono font-extrabold tabular-nums leading-none mr-0.5"
                 style={{
@@ -3093,7 +3262,7 @@ export function GameDayView({
                 {liveGame.homeRuns}
               </span>
               <span
-                className="text-[9.5px] font-mono leading-none hidden min-[375px]:inline"
+                className="text-[9.5px] font-mono leading-none hidden min-[500px]:inline"
                 style={{color: THEME.inkMuted}}>
                 {!liveGame.isAllStar
                   ? `${liveGame.homeTeam.wins}-${liveGame.homeTeam.losses}`
@@ -3109,11 +3278,11 @@ export function GameDayView({
             </div>
           </div>
 
-          {/* Series / ASG Tag + Live Inning Pill */}
-          <div className="flex items-center gap-1 shrink-0">
+          {/* Series / ASG Tag + Play-by-Play Toggle + Live Inning Pill */}
+          <div className="flex items-center justify-end gap-1 min-w-0 flex-1">
             {liveGame.isAllStar && (
               <span
-                className="px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold uppercase border flex items-center gap-0.5 leading-none"
+                className="px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold uppercase border flex items-center gap-0.5 leading-none whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: THEME.goldSoft,
                   borderColor: THEME.goldBorder,
@@ -3125,7 +3294,8 @@ export function GameDayView({
             )}
             {liveGame.seriesLabel && !liveGame.isAllStar && (
               <span
-                className="px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold uppercase border leading-none"
+                title={`${liveGame.seriesLabel} · G${liveGame.gameNumberInSeries}`}
+                className="min-w-0 truncate px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold uppercase border leading-none"
                 style={{
                   backgroundColor: THEME.goldSoft,
                   borderColor: THEME.goldBorder,
@@ -3134,8 +3304,32 @@ export function GameDayView({
                 {liveGame.seriesLabel} · G{liveGame.gameNumberInSeries}
               </span>
             )}
+            {!liveGame.isComplete && (
+              <button
+                type="button"
+                data-testid="gameday-play-by-play-button"
+                onClick={handleOpenPlayByPlay}
+                className="px-1.5 sm:px-2 py-0.5 rounded-md border text-[10px] sm:text-[11px] font-semibold leading-none inline-flex items-center justify-center gap-1 hover:bg-[#1C2C3D] active:scale-[0.97] transition-all whitespace-nowrap shrink-0"
+                style={{
+                  backgroundColor: THEME.surfaceRecessed,
+                  borderColor: THEME.borderStrong,
+                  color: THEME.inkPrimary,
+                }}>
+                <span>Play-by-Play</span>
+                {liveGame.playLog.length > 0 && (
+                  <span
+                    className="hidden min-[401px]:inline-flex items-center justify-center px-1 py-0 rounded-full text-[9px] font-mono font-bold leading-none tabular-nums"
+                    style={{
+                      backgroundColor: THEME.cardBg,
+                      color: THEME.emerald,
+                    }}>
+                    {liveGame.playLog.length}
+                  </span>
+                )}
+              </button>
+            )}
             <span
-              className="px-1.5 py-0.5 rounded-md border font-mono text-[10px] sm:text-[11px] font-bold tabular-nums leading-none whitespace-nowrap"
+              className="px-1.5 py-0.5 rounded-md border font-mono text-[10px] sm:text-[11px] font-bold tabular-nums leading-none whitespace-nowrap shrink-0"
               style={{
                 backgroundColor: THEME.surfaceRecessed,
                 borderColor: THEME.borderHairline,
@@ -3259,14 +3453,23 @@ export function GameDayView({
         </div>
       </div>
 
-      {/* 2. FLEXIBLE OVERHEAD FIELD DIAMOND (SCALES RESPONSIVELY TO REMAINING HEIGHT) */}
+      {/* 2. FLEXIBLE OVERHEAD FIELD DIAMOND (EDGE-TO-EDGE INSIDE OUTER CARD, ZERO GUTTER) */}
       <div
-        className="relative flex-1 min-h-0 rounded-xl border p-1 sm:p-1.5 shadow-lg flex flex-col justify-center overflow-hidden"
+        data-testid="gameday-field-card"
+        className="relative flex-1 min-h-0 my-auto -mx-0.5 sm:-mx-1.5 md:mx-0 rounded-xl border p-0 shadow-lg flex flex-col overflow-hidden [@media(max-height:450px)]:max-h-none"
         style={{
-          backgroundColor: THEME.cardBg,
+          backgroundColor: '#0D1620',
           borderColor: THEME.borderHairline,
+          maxHeight:
+            fieldCardMaxHeight !== undefined
+              ? `${fieldCardMaxHeight}px`
+              : undefined,
         }}>
-        <OverheadBaseballFieldSvg live={liveGame} season={season} />
+        <OverheadBaseballFieldSvg
+          live={liveGame}
+          season={season}
+          onFieldCardMaxHeightChange={setFieldCardMaxHeight}
+        />
         {activeBigMoment && onDismissBigMoment && (
           <BigMomentPopupOverlay
             moment={activeBigMoment}

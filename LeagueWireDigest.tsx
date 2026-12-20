@@ -32,9 +32,11 @@ export function SeasonLeagueWireDigestCard({
   const items = useMemo(
     () =>
       (season.leagueWire?.items ?? []).filter(
-        (it) => it.kind === 'INTERVIEW' || isHighSignalNewsWireItem(it),
+        (it) =>
+          it.kind === 'INTERVIEW' ||
+          isHighSignalNewsWireItem(it, season.userTeamId),
       ),
-    [season.leagueWire?.items],
+    [season.leagueWire?.items, season.userTeamId],
   );
 
   const badgeColorForItem = (item: LeagueWireItem) => {
@@ -81,8 +83,18 @@ export function SeasonLeagueWireDigestCard({
                   ? '3-HR'
                   : cat === 'EXTRA_INNINGS'
                     ? 'EXTRAS'
-                    : 'MILESTONE';
-        if (cat === 'MANAGER_EJECTION') {
+                    : cat === 'DIVISION_SHOWDOWN'
+                      ? 'DIVISION SHOWDOWN'
+                      : cat === 'REVENGE_GAME'
+                        ? 'REVENGE GAME'
+                        : cat === 'SERIES_SWEEP'
+                          ? 'SERIES SWEEP'
+                          : cat === 'PLAYOFF_REMATCH'
+                            ? 'PLAYOFF REMATCH'
+                            : cat === 'MILESTONE_WATCH'
+                              ? 'MILESTONE WATCH'
+                              : 'MILESTONE';
+        if (cat === 'MANAGER_EJECTION' || cat === 'REVENGE_GAME') {
           return {
             bg: THEME.crimsonSoft,
             border: THEME.crimsonBorder,
@@ -90,7 +102,7 @@ export function SeasonLeagueWireDigestCard({
             label: shortLabel,
           };
         }
-        if (cat === 'PITCHING_GEM') {
+        if (cat === 'PITCHING_GEM' || cat === 'SERIES_SWEEP') {
           return {
             bg: THEME.emeraldSoft,
             border: THEME.emeraldBorder,
@@ -98,7 +110,7 @@ export function SeasonLeagueWireDigestCard({
             label: shortLabel,
           };
         }
-        if (cat === 'EXTRA_INNINGS') {
+        if (cat === 'EXTRA_INNINGS' || cat === 'DIVISION_SHOWDOWN') {
           return {
             bg: THEME.infoBg,
             border: THEME.infoBorder,
