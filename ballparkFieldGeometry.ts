@@ -11,13 +11,75 @@ export const FIELD_VIEWBOX_WIDTH = 460;
 export const FIELD_VIEWBOX_HEIGHT = 390;
 
 // Expanded Game Day Stadium Bowl SVG coordinate frame keeping all playing-field
-// coordinates 100% identical while cleanly enclosing 360° multi-deck seating,
-// outfield bleachers, center-field scoreboard, and non-overlapping corner UI cards.
-export const STADIUM_VIEWBOX_MIN_X = -40;
-export const STADIUM_VIEWBOX_MIN_Y = -38;
-export const STADIUM_VIEWBOX_WIDTH = 540;
-export const STADIUM_VIEWBOX_HEIGHT = 502;
+// coordinates 100% identical while tightly framing the 360° multi-deck seating,
+// outfield bleachers, center-field scoreboard, and top ATT/DEF + storyline pills.
+// Static default crops 16 units per side (-40..500 -> -24..484); dynamic framing
+// adapts smoothly between full uncropped [-40, 500] (width 540) and most-cropped
+// safe bounds [-10, 470] (width 480, max 30 units cropped per side).
+// Top includes 26-unit band above ATT/DEF (-32) for the storyline pill (-54..-36);
+// bottom sits 4 units below lowest stadium exterior shadow (y = 459 -> 463).
+export const STADIUM_VIEWBOX_MIN_X = -24;
+export const STADIUM_VIEWBOX_MIN_Y = -58;
+export const STADIUM_VIEWBOX_WIDTH = 508;
+export const STADIUM_VIEWBOX_HEIGHT = 521;
 export const STADIUM_VIEWBOX = `${STADIUM_VIEWBOX_MIN_X} ${STADIUM_VIEWBOX_MIN_Y} ${STADIUM_VIEWBOX_WIDTH} ${STADIUM_VIEWBOX_HEIGHT}`;
+
+// Dynamic horizontal framing bounds (height stays fixed at STADIUM_VIEWBOX_HEIGHT)
+export const STADIUM_VIEWBOX_FULL_MIN_X = -40;
+export const STADIUM_VIEWBOX_FULL_WIDTH = 540; // spans [-40, 500]
+export const STADIUM_VIEWBOX_SAFE_MIN_X = -10;
+export const STADIUM_VIEWBOX_SAFE_WIDTH = 480; // spans [-10, 470] (max 30/side crop)
+
+export interface StadiumViewBox {
+  minX: number;
+  minY: number;
+  width: number;
+  height: number;
+  viewBox: string;
+}
+
+/**
+ * Computes a dynamic horizontal viewBox for the stadium SVG keeping height fixed
+ * at `STADIUM_VIEWBOX_HEIGHT` (`521`, `minY = -58`) and clamping width to `[480, 540]`
+ * so wide containers show the full uncropped `[-40, 500]` bowl and tall portrait
+ * containers crop at most 30 units per side (`[-10, 470]`).
+ * Falls back to static defaults when dimensions are not yet measured.
+ */
+export function computeDynamicStadiumViewBox(
+  containerWidth: number,
+  containerHeight: number,
+): StadiumViewBox {
+  if (
+    !Number.isFinite(containerWidth) ||
+    !Number.isFinite(containerHeight) ||
+    containerWidth <= 0 ||
+    containerHeight <= 0
+  ) {
+    return {
+      minX: STADIUM_VIEWBOX_MIN_X,
+      minY: STADIUM_VIEWBOX_MIN_Y,
+      width: STADIUM_VIEWBOX_WIDTH,
+      height: STADIUM_VIEWBOX_HEIGHT,
+      viewBox: STADIUM_VIEWBOX,
+    };
+  }
+  const width = Math.min(
+    STADIUM_VIEWBOX_FULL_WIDTH,
+    Math.max(
+      STADIUM_VIEWBOX_SAFE_WIDTH,
+      STADIUM_VIEWBOX_HEIGHT * (containerWidth / containerHeight),
+    ),
+  );
+  const minX =
+    STADIUM_VIEWBOX_FULL_MIN_X + (STADIUM_VIEWBOX_FULL_WIDTH - width) / 2;
+  return {
+    minX,
+    minY: STADIUM_VIEWBOX_MIN_Y,
+    width,
+    height: STADIUM_VIEWBOX_HEIGHT,
+    viewBox: `${minX.toFixed(2)} ${STADIUM_VIEWBOX_MIN_Y} ${width.toFixed(2)} ${STADIUM_VIEWBOX_HEIGHT}`,
+  };
+}
 
 export const HOME_PLATE_PT = {x: 230, y: 342} as const;
 export const FOUL_ORIGIN_PT = {x: 230, y: 344} as const;
@@ -218,8 +280,8 @@ export function getOutfieldWallPoint(
     OUTFIELD_STADIUM_OUTER_RADIUS - 4,
   );
 
-  const minX = STADIUM_VIEWBOX_MIN_X + safeMarginPx;
-  const maxX = STADIUM_VIEWBOX_MIN_X + STADIUM_VIEWBOX_WIDTH - safeMarginPx;
+  const minX = STADIUM_VIEWBOX_SAFE_MIN_X + safeMarginPx;
+  const maxX = STADIUM_VIEWBOX_SAFE_MIN_X + STADIUM_VIEWBOX_SAFE_WIDTH - safeMarginPx;
   const minY = STADIUM_VIEWBOX_MIN_Y + safeMarginPx;
   const maxY = STADIUM_VIEWBOX_MIN_Y + STADIUM_VIEWBOX_HEIGHT - safeMarginPx;
 
@@ -298,8 +360,8 @@ export function computeHomeRunLandingPoint(
   const x = Math.round(
     clampNum(
       wall.wallX + wall.ux * overshootPx,
-      STADIUM_VIEWBOX_MIN_X + HR_VIEWBOX_SAFE_MARGIN_PX,
-      STADIUM_VIEWBOX_MIN_X + STADIUM_VIEWBOX_WIDTH - HR_VIEWBOX_SAFE_MARGIN_PX,
+      STADIUM_VIEWBOX_SAFE_MIN_X + HR_VIEWBOX_SAFE_MARGIN_PX,
+      STADIUM_VIEWBOX_SAFE_MIN_X + STADIUM_VIEWBOX_SAFE_WIDTH - HR_VIEWBOX_SAFE_MARGIN_PX,
     ),
   );
   const y = Math.round(

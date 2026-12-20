@@ -28,13 +28,13 @@ import {
 import {getPerceptionTier} from '../gmCareerEngine';
 import {getUserLineupInjuryLockout} from '../lineupInjuryGuard';
 import {
-  getExpiredUserStaff,
   getStaffLetterGrade,
+  getStaffTrainingSpec,
   getTeamStaffList,
-  getVacantUserStaff,
   isPlayerInjured,
   STAFF_ROLE_META,
 } from '../staffEngine';
+import {getDailyTasksView} from '../trainingPointsEngine';
 import {getTradeDeadlineStatus} from '../tradeEngine';
 import {
   getSafeFanSentiment,
@@ -59,7 +59,6 @@ export type FranchiseTaskActionKind =
   | 'OPEN_MINORS'
   | 'OPEN_FIELD'
   | 'OPEN_STAFF'
-  | 'OPEN_STAFF_REVIEW'
   | 'OPEN_TRADE'
   | 'OPEN_CONTRACTS'
   | 'OPEN_DRAFT'
@@ -585,7 +584,7 @@ export function computeFranchiseTasks(
   }
 
   // ==========================================================================
-  // 5. COACH / STAFF TASKS (Live Coaching Staff Actionable Recommendations + Expiring/Hot-Seat)
+  // 5. COACH / STAFF TASKS (Live Coaching Staff Actionable Recommendations + Hot-Seat/TP Upgrade)
   // ==========================================================================
   const activeCoachingTasks = (season.staffInsights ?? []).filter(
     (ins) => !ins.dismissed && ins.category === 'task',
@@ -619,26 +618,6 @@ export function computeFranchiseTasks(
     });
   }
 
-  const expiredStaff = getExpiredUserStaff(season);
-  const vacantStaff = getVacantUserStaff(season);
-  const staffUrgentTotal = expiredStaff.length + vacantStaff.length;
-  if (staffUrgentTotal > 0) {
-    const roleSummary = [...expiredStaff, ...vacantStaff]
-      .slice(0, 2)
-      .map((s) => `${STAFF_ROLE_META[s.role].shortTitle} (${s.vacant ? 'Vacant' : 'Expired'})`)
-      .join(', ');
-    tasks.push({
-      id: 'task_coach_expiring',
-      stakeholder: 'COACH',
-      priority: 'URGENT',
-      title: `${staffUrgentTotal} Staff ${staffUrgentTotal === 1 ? 'Contract Needs' : 'Contracts Need'} Decision`,
-      detail: `${roleSummary} — re-sign expiring coaches or hire replacements from the Staff Market.`,
-      statusText: `${staffUrgentTotal} Pending`,
-      actionLabel: 'Review Staff →',
-      actionKind: 'OPEN_STAFF_REVIEW',
-    });
-  }
-
   const teamStaffList = getTeamStaffList(userTeam.staff);
   const hotSeatCoaches: StaffMember[] = teamStaffList.filter((s) => {
     if (s.vacant) return false;
@@ -655,29 +634,52 @@ export function computeFranchiseTasks(
       stakeholder: 'COACH',
       priority: 'ACTION',
       title: `Hot Seat Alert: ${STAFF_ROLE_META[worst.role].title} ${worst.name}`,
-      detail: `${fs}% Fan Sentiment (${fs < 30 ? 'Public Scapegoat' : 'Hot Seat'})${hotSeatCoaches.length > 1 ? ` · ${hotSeatCoaches.length} staff under fire` : ''}. Upgrade training or hire a fresh voice.`,
+      detail: `${fs}% Fan Sentiment (${fs < 30 ? 'Public Scapegoat' : 'Hot Seat'})${hotSeatCoaches.length > 1 ? ` · ${hotSeatCoaches.length} staff under fire` : ''}. Upgrade with Training Points or hire a fresh voice.`,
       statusText: `${fs}% Fan Sent.`,
       actionLabel: 'Open Staff →',
       actionKind: 'OPEN_STAFF',
     });
   }
 
-  const weakStaff = teamStaffList
-    .filter((s) => !s.vacant && s.grade < 60)
-    .sort((a, b) => a.grade - b.grade);
-  if (weakStaff.length > 0) {
-    const lowest = weakStaff[0];
+  const tpBalance = getDailyTasksView(season).balance;
+  const upgradeableStaff = teamStaffList
+    .filter((s) => !s.vacant)
+    .map((s) => ({member: s, spec: getStaffTrainingSpec(s)}))
+    .filter(
+      ({spec}) => spec.canUpgrade && spec.level < 5 && spec.nextLevel !== null,
+    )
+    .sort((a, b) => a.member.grade - b.member.grade);
+  const affordableUpgradeStaff = upgradeableStaff.find(
+    ({spec}) => tpBalance >= spec.costTP,
+  );
+  if (affordableUpgradeStaff) {
+    const {member: lowest, spec} = affordableUpgradeStaff;
     const letter = getStaffLetterGrade(lowest.grade);
     tasks.push({
       id: 'task_coach_upgrade',
       stakeholder: 'COACH',
-      priority: cash >= 4.0 ? 'ACTION' : 'GOAL',
-      title: `Upgrade ${weakStaff.length} Subpar Coaching ${weakStaff.length === 1 ? 'Role' : 'Roles'}`,
-      detail: `Lowest unit: ${STAFF_ROLE_META[lowest.role].title} ${lowest.name} (${letter}, Grade ${lowest.grade}). Invest in training or hire from the Staff Market.`,
-      statusText: `${weakStaff.length}/5 Below C+`,
+      priority: 'ACTION',
+      title: `Upgrade ${STAFF_ROLE_META[lowest.role].shortTitle}: ${lowest.name}`,
+      detail: `You have ${tpBalance} TP: upgrade ${lowest.name} (${letter}, Grade ${lowest.grade}) to Level ${spec.nextLevel} for ${spec.costTP} TP`,
+      statusText: `Lv ${spec.level}→${spec.nextLevel} · ${spec.costTP} TP`,
       actionLabel: 'Open Staff →',
       actionKind: 'OPEN_STAFF',
     });
+  } else if (upgradeableStaff.length > 0) {
+    const {member: lowest, spec} = upgradeableStaff[0];
+    if (lowest.grade < 60) {
+      const letter = getStaffLetterGrade(lowest.grade);
+      tasks.push({
+        id: 'task_coach_upgrade',
+        stakeholder: 'COACH',
+        priority: 'GOAL',
+        title: `Upgrade ${STAFF_ROLE_META[lowest.role].shortTitle}: ${lowest.name}`,
+        detail: `You have ${tpBalance} TP: upgrade ${lowest.name} (${letter}, Grade ${lowest.grade}) to Level ${spec.nextLevel} for ${spec.costTP} TP`,
+        statusText: `${tpBalance}/${spec.costTP} TP`,
+        actionLabel: 'Open Staff →',
+        actionKind: 'OPEN_STAFF',
+      });
+    }
   }
 
   // ==========================================================================

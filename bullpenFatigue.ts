@@ -23,6 +23,10 @@ export interface RelieverFreshnessStatus {
   barColor: string;
 }
 
+const RELIEVER_OUTING_DRAIN_SCALE = 0.6;
+const RELIEVER_RECOVERY_SCALE = 1.5;
+const RELIEVER_IN_GAME_DRAIN_PER_PITCH = 0.9;
+
 export interface RelieverFatiguePenalties {
   tier: RelieverFreshnessTier;
   veloPenalty: number; // rating points subtracted from velocity (0..18, hard-floored >= 40 in PA model)
@@ -228,7 +232,7 @@ export function computeInGameRelieverEffectiveStamina(
   medicalFacilityLvl = 1,
 ): number {
   const medScale = Math.max(0.82, 1 - (medicalFacilityLvl - 1) * 0.035);
-  const inGameDrain = pitchesThrownInGame * 1.35 * medScale;
+  const inGameDrain = pitchesThrownInGame * RELIEVER_IN_GAME_DRAIN_PER_PITCH * medScale;
   return clampNum(startingBullpenStamina - inGameDrain, 0, 100);
 }
 
@@ -327,7 +331,7 @@ export function applyRelieverOutingFatigue(
 
   // Subtle medical facility cushion (up to -8% drain at Lv 6 so fatigue stays genuine)
   const medScale = Math.max(0.92, 1 - (medicalFacilityLvl - 1) * 0.016);
-  const totalDrain = Math.round((pitchDrain + consecPenalty) * medScale);
+  const totalDrain = Math.round((pitchDrain + consecPenalty) * medScale * RELIEVER_OUTING_DRAIN_SCALE);
   const staminaAfter = Math.round(clampNum(staminaBefore - totalDrain, 0, 100));
 
   // Update rolling 3-day pitch log
@@ -525,6 +529,7 @@ function recoverSinglePitcherAfterDay(
         rec = randBetween(35, 45) + facilityBonus;
       }
     }
+    if (p.role !== 'SP') rec *= RELIEVER_RECOVERY_SCALE;
     const next = Math.round(clampNum(cur + rec, 0, 100));
     setPitcherStamina(p, next);
     if (next >= 100) {

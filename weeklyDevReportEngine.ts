@@ -24,7 +24,7 @@ export const MAX_WEEKLY_DEV_REPORTS = 12;
 function isCoachFilledAndActive(
   coach: StaffMember | undefined,
 ): coach is StaffMember {
-  return Boolean(coach && !coach.vacant && !coach.contractExpired);
+  return Boolean(coach && !coach.vacant);
 }
 
 function safeControlVal(p: Player): number {

@@ -61,6 +61,8 @@ export const MAX_PA_ON_BASE_PROB = 0.48;
 export const BASELINE_K_PROB = 0.23;
 export const BASELINE_BB_PROB = 0.079;
 export const BASELINE_HR_PROB = 0.032;
+/** Log-odds model BABIP baseline (legacy 0.296 minus 0.013, matching MLB ~.290). */
+const LOGODDS_BABIP_BASELINE = 0.283;
 
 function clampNum(v: number, min: number, max: number): number {
   if (!Number.isFinite(v)) return min;
@@ -77,9 +79,11 @@ export function sigmoid(x: number): number {
   return 1 / (1 + Math.exp(-x));
 }
 
-export const DEFAULT_K_LOGIT_INTERCEPT = logit(BASELINE_K_PROB);
-export const DEFAULT_BB_LOGIT_INTERCEPT = logit(BASELINE_BB_PROB);
-export const DEFAULT_HR_LOGIT_INTERCEPT = logit(BASELINE_HR_PROB);
+/** Full-season calibrated intercepts, tuned so a simulated league lands near
+ *  MLB averages: ~4.5 R/G, ~22% K, ~8.5% BB, ~3.0% HR. */
+export const DEFAULT_K_LOGIT_INTERCEPT = -1.203636;
+export const DEFAULT_BB_LOGIT_INTERCEPT = -2.514781;
+export const DEFAULT_HR_LOGIT_INTERCEPT = -3.603971;
 
 export interface LogitIntercepts {
   k: number;
@@ -815,7 +819,7 @@ function computeCalibratedPaProbsLogOdds(
     : 0;
 
   let babip = clampNum(
-    (0.296 +
+    (LOGODDS_BABIP_BASELINE +
       babipEnvAdj +
       batterConDelta * 0.036 +
       batterSpeedDelta * 0.014 -
@@ -1193,9 +1197,12 @@ export function evaluateAiPitchingHook(
         input.earnedRunsAllowed <= 1 &&
         runnersOn === 0;
       if (
-        (!isDominatingClean && input.pitchesThrown >= ttoPitchThreshold) ||
-        input.runsAllowed >= ttoRunsThreshold ||
-        isHighLeverageTraffic
+        !isDominatingClean &&
+        (input.pitchesThrown >= ttoPitchThreshold ||
+          (input.runsAllowed >= ttoRunsThreshold &&
+            input.pitchesThrown >= input.pitchBudget * 0.6) ||
+          (isHighLeverageTraffic &&
+            input.pitchesThrown >= input.pitchBudget * 0.75))
       ) {
         return {shouldPull: true, reason: 'tto_3rd_pass'};
       }
